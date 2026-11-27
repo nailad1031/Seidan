@@ -1,0 +1,14 @@
+# Normalize line endings across platforms and GitHub source ZIP archives.
+* text=auto
+
+# Windows batch / command scripts MUST use CRLF so cmd.exe parses UTF-8 labels & blocks reliably.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Shell scripts use LF.
+*.sh text eol=lf
+
+# Prebuilt native binaries & binary profile data must never undergo EOL conversion
+# (keep text files like prebuilt/fastpf/LICENSE.txt as normal text so EOL matches FAST_PREFILL_LICENSE.txt).
+prebuilt/**/*.dll binary
+prebuilt/**/*.bin binary

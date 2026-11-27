@@ -1,0 +1,58 @@
+Seidan — Attribution, Copyright & License Scope Notice
+======================================================
+
+1. License Scope Boundary
+   - **Public Source Code (`MIT License` — see `LICENSE`)**:
+     All C++/CUDA/Python/CMake/batch source code in this repository
+     (`CMakeLists.txt`, `cmake/`, `include/`, `src/`, `serve/`, `scripts/`,
+     `tools/vision/`, `config/user_settings.default.json`, `prebuilt/profile/glm53-ud-profile.bin`,
+     and documentation) is licensed under the MIT License.
+   - **Prebuilt Fast Prefill DLL (`prebuilt/fastpf/prefix_native.dll` — NOT MIT)**:
+     Included directly in this repository so users can reproduce full 2,200+ tok/s
+     Fast Prefill performance out of the box after `git clone` and `0_build_windows.cmd`.
+     Licensed in binary-only form under `FAST_PREFILL_LICENSE.txt` (copied at
+     `prebuilt/fastpf/LICENSE.txt`). Seidan's MIT source code builds and runs
+     independently without this DLL.
+
+2. Upstream & Third-Party Software Attributions
+   - **Strata** (`https://github.com/Niko1221/Strata`) — MIT License
+     Copyright (c) 2026 Niko1221 and the Strata contributors.
+     Seidan builds upon and extends the Strata inference engine and API server.
+   - **llama.cpp / ggml** (`https://github.com/ggml-org/llama.cpp`, `https://github.com/ggml-org/ggml`) — MIT License
+     Copyright (c) 2023-2026 The ggml authors.
+     Seidan incorporates shared definitions in `third_party/ggml/`, fetches pinned
+     upstream `llama.cpp` revisions at build time via `0_build_windows.cmd` for
+     `seidan-serve.exe` and `seidan-vision.exe` (including `mtmd`, `stb_image`,
+     and `nlohmann/json`), and uses ggml quantization definitions inside
+     `prebuilt/fastpf/prefix_native.dll`.
+   - **NVIDIA CUTLASS v4.8.0** (`https://github.com/NVIDIA/cutlass`) — BSD-3-Clause
+     Copyright (c) 2017-2026 NVIDIA Corporation and affiliates.
+     Used to compile `prebuilt/fastpf/prefix_native.dll` (C++ headers only;
+     `python/CuTeDSL` is not used).
+   - **NVIDIA CUDA Runtime & cuBLAS** — NVIDIA CUDA Toolkit EULA
+     `prebuilt/fastpf/prefix_native.dll` statically links `cudart_static` via `nvcc`
+     and dynamically loads only `cublasLt64_12.dll` from the user's own NVIDIA CUDA
+     Toolkit installation. The source-built `seidan-serve.exe` dynamically loads
+     `cudart64_12.dll` and `cublasLt64_12.dll` from the user's CUDA Toolkit.
+     Neither runtime DLL is redistributed here.
+
+   Full license texts are provided in `THIRD_PARTY_LICENSES.txt`.
+
+3. Model Weights & Expert Rank Profile (`prebuilt/profile/glm53-ud-profile.bin`)
+   - **No Model Weights Bundled**:
+     This repository contains NO model weights (`.gguf`). Models downloaded via
+     `1_download_model.bat` are fetched directly from Hugging Face and remain
+     subject to their respective upstream model licenses (e.g., Z.ai / Zhipu AI
+     GLM-5.3-Flash, Huihui-ai abliterated fine-tune, Unsloth GGUF).
+   - **Expert Rank Profile (`prebuilt/profile/glm53-ud-profile.bin`, 48 KB)**:
+     Contains only aggregate integer per-layer expert activation frequency counts
+     (42 MoE layers × 288 experts, `MEH4` format) collected to optimize initial
+     VRAM/V100 expert residency for GLM-5.3-Flash. It contains NO model weights,
+     NO prompt text, and NO local paths, and is provided under the MIT License.
+
+4. Trademarks & Non-Affiliation
+   NVIDIA, CUDA, cuBLAS, GeForce, RTX, Tesla, Microsoft, Windows, Visual Studio,
+   OpenAI, Anthropic, Hugging Face, Zhipu AI / Z.ai, GLM, Unsloth, and Huihui-ai
+   are trademarks or registered trademarks of their respective owners. Seidan is
+   an independent open-source project and is not affiliated with or endorsed by
+   any of these organizations.

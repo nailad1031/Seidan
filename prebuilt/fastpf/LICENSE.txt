@@ -1,0 +1,51 @@
+Seidan Fast Prefill Binary License (`prebuilt/fastpf/prefix_native.dll`)
+========================================================================
+
+Copyright (c) 2026 Seidan contributors. All rights reserved.
+
+1. Scope (Separate from the MIT Source License)
+   This license applies ONLY to the prebuilt binary file
+   `prebuilt/fastpf/prefix_native.dll` included in this repository.
+   It is NOT licensed under the MIT License in `LICENSE`.
+   The source code of Seidan (`CMakeLists.txt`, `src/`, `include/`, `serve/`,
+   `scripts/`, `tools/vision/`) remains licensed under the MIT License and
+   operates independently without this DLL via Seidan's built-in standard
+   prefill and decode paths.
+
+2. Permitted Use
+   You are granted a non-exclusive, worldwide, royalty-free license to:
+   - Execute `prebuilt/fastpf/prefix_native.dll` on your own hardware together
+     with Seidan; and
+   - Copy and redistribute `prebuilt/fastpf/prefix_native.dll` ONLY in
+     unmodified binary form alongside Seidan, provided that you retain this
+     license file (`FAST_PREFILL_LICENSE.txt` / `prebuilt/fastpf/LICENSE.txt`),
+     `NOTICE`, and `THIRD_PARTY_LICENSES.txt`.
+
+3. Restrictions
+   Except to the extent expressly permitted by applicable law, you may NOT:
+   - Reverse engineer, decompile, disassemble, or attempt to derive source code
+     from `prebuilt/fastpf/prefix_native.dll`;
+   - Modify, patch, or create derivative works of the binary; or
+   - Redistribute the binary as a standalone library or bundled inside an
+     unrelated commercial product without prior written permission.
+
+4. Third-Party Components Compiled Into or Linked By This Binary
+   `prebuilt/fastpf/prefix_native.dll` incorporates or links the following
+   third-party software (see `THIRD_PARTY_LICENSES.txt` for full license texts):
+   - **NVIDIA CUTLASS v4.8.0** (BSD-3-Clause, Copyright (c) 2017-2026 NVIDIA
+     Corporation and affiliates; C++ headers only — `python/CuTeDSL` is NOT used).
+   - **ggml** (MIT License, Copyright (c) 2023-2026 The ggml authors) — quantized
+     block definitions and lookup grids.
+   - **Strata** (MIT License, Copyright (c) 2026 Niko1221 and the Strata
+     contributors) — attention/DSA data structures.
+   - **NVIDIA CUDA Runtime (12.8)** — statically linked by `nvcc` and subject
+     to the NVIDIA CUDA Toolkit End User License Agreement (EULA). At runtime,
+     `prefix_native.dll` dynamically loads `cublasLt64_12.dll` from the user's
+     installed NVIDIA CUDA Toolkit (`CUDA_PATH\bin`).
+
+5. Disclaimer of Warranty & Limitation of Liability
+   THIS BINARY IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL
+   THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+   LIABILITY ARISING FROM, OUT OF, OR IN CONNECTION WITH THE BINARY OR ITS USE.

@@ -1,0 +1,181 @@
+THIRD-PARTY SOFTWARE LICENSES AND NOTICES
+=========================================
+
+This file lists third-party software components used by Seidan, separated into:
+  - Part A: Public source repository & build-time dependencies (MIT-compatible)
+  - Part B: Prebuilt Fast Prefill DLL included in this repository
+            (`prebuilt/fastpf/prefix_native.dll` — NOT licensed under MIT)
+  - Part C: Model weights downloaded separately by the user
+
+Each component remains subject to its own respective license terms.
+
+
+===============================================================================
+PART A — PUBLIC SOURCE REPOSITORY & BUILD-TIME DEPENDENCIES
+===============================================================================
+
+-------------------------------------------------------------------------------
+A-1. Strata (upstream engine, core/kernel libraries, GGUF reader, serve/ API
+     server base, serve/chat_template.jinja)
+     Repository: https://github.com/Niko1221/Strata
+     License: MIT License
+-------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2026 Niko1221 and the Strata contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------------
+A-2. llama.cpp / ggml
+     - Source repo: third_party/ggml/ggml-common.h (unmodified copy, see
+       third_party/ggml/LICENSE & VERSION.txt), quantization helper excerpts in
+       include/ and src/, and frozen Unicode classification data in
+       serve/glm_tokenizer.py.
+     - Engine build dependency (`CMakeLists.txt`): seidan-serve.exe statically
+       links GGML dense/MMQ/CPU sources fetched from upstream llama.cpp
+       (pinned revision in third_party/ggml/VERSION.txt, or SEIDAN_GGML_DIR).
+     - Vision helper build dependency (`tools/vision/CMakeLists.txt`):
+       0_build_windows.cmd builds standalone static CPU `vision/seidan-vision.exe`
+       from source against a pinned upstream llama.cpp revision containing the
+       GLM-5V `mtmd` projector (along with its MIT/BSD/public-domain vendored
+       utilities such as stb_image and nlohmann/json).
+     Repositories:
+       https://github.com/ggml-org/llama.cpp
+       https://github.com/ggml-org/ggml
+     License: MIT License
+-------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+===============================================================================
+PART B — PREBUILT FAST PREFILL BINARY IN REPOSITORY (OUTSIDE MIT SCOPE)
+`prebuilt/fastpf/prefix_native.dll` is provided in binary form and is NOT
+relicensed under Seidan's MIT License.
+===============================================================================
+
+-------------------------------------------------------------------------------
+B-1. Seidan Prebuilt Fast Prefill Native DLL
+     File: prebuilt/fastpf/prefix_native.dll
+     License: See FAST_PREFILL_LICENSE.txt and prebuilt/fastpf/LICENSE.txt
+              (binary-only; NOT MIT)
+     Compiled with: NVIDIA CUTLASS v4.8.0 (BSD-3-Clause; see B-2 below),
+                    ggml (MIT; see A-2 above), Strata (MIT; see A-1 above),
+                    and NVIDIA CUDA Runtime static library (see B-3 below).
+-------------------------------------------------------------------------------
+
+This optional DLL is dynamically loaded at runtime (`seidan-serve.exe` also
+runs without it on its built-in standard prefill path). Refer to
+`FAST_PREFILL_LICENSE.txt` for permitted use and redistribution terms.
+
+-------------------------------------------------------------------------------
+B-2. NVIDIA CUTLASS (used to compile prefix_native.dll; CuTe DSL NOT used)
+     Repository: https://github.com/NVIDIA/cutlass
+     License: BSD-3-Clause
+-------------------------------------------------------------------------------
+
+Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: BSD-3-Clause
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING BUT NOT LIMITED TO THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE, ARISING FROM, OUT OF OR IN ANY WAY
+OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Note: Files under CUTLASS `python/CuTeDSL` (NVIDIA EULA) are NOT used in
+Seidan or in `prefix_native.dll`.
+
+-------------------------------------------------------------------------------
+B-3. NVIDIA CUDA Toolkit 12.8 Runtime (`cudart_static` linked in DLL)
+     License: NVIDIA CUDA Toolkit End User License Agreement (EULA)
+     Reference: https://docs.nvidia.com/cuda/archive/12.8.0/eula/index.html
+-------------------------------------------------------------------------------
+
+`prebuilt/fastpf/prefix_native.dll` statically links the NVIDIA CUDA Runtime
+library (`cudart_static`) as permitted under Attachment A (Redistributable
+Code) of the NVIDIA CUDA Toolkit 12.8 EULA, and dynamically loads
+`cublasLt64_12.dll` from the user's installed CUDA 12.8+ Toolkit at runtime.
+No standalone NVIDIA CUDA DLLs, Microsoft Visual C++ Redistributable DLLs,
+Python runtimes, or third-party Vision DLLs are bundled in this repository.
+
+
+===============================================================================
+PART C — MODEL WEIGHTS (DOWNLOADED SEPARATELY BY THE USER)
+===============================================================================
+
+No model weights or tokenizer GGUF files are included in this repository.
+Model GGUF files and optional `mmproj` Vision files downloaded via
+`1_download_model.bat` are retrieved directly by the user from Hugging Face
+and remain governed by their respective upstream model licenses:
+
+  - Upstream GLM-5.3-Flash:
+    https://huggingface.co/zai-org/GLM-5.3-Flash
+  - Unsloth GGUF quantizations:
+    https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF
+  - Huihui-ai GGUF quantizations (default preset in 1_download_model.bat):
+    https://huggingface.co/huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF
+
+Users are responsible for reviewing and complying with the license terms of
+each model they download.
+
+Note: `prebuilt/profile/glm53-ud-profile.bin` (48 KB) is an empirical expert
+selection frequency table (pure integers, zero model weights) distributed under
+Seidan's MIT License (`LICENSE`).

@@ -1,0 +1,67 @@
+# Build artifacts & native binaries
+build/
+build-*/
+out/
+*.exe
+*.dll
+!/prebuilt/fastpf/prefix_native.dll
+*.pdb
+*.lib
+*.exp
+*.obj
+*.o
+*.so
+*.dylib
+*.ilk
+
+# Python environments & caches
+python/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Models, packs, profiles & temporary runtime data (root-anchored so prebuilt/ and tools/vision/ stay tracked)
+models/*
+!models/.gitkeep
+/packs/
+/pack/
+/profile/
+/vision/
+/logs/
+/fastpf/
+/Temp/
+*.gguf
+*.gguf.part
+*.gpi
+*.gpi1
+*.gve1
+*.sve
+*.bin
+!/prebuilt/profile/glm53-ud-profile.bin
+
+# User local runtime configs & secrets
+config/user_settings.json
+config/runtime-active.json
+*.shared-settings.json
+.env
+.env.*
+*.key
+*.pem
+
+# Profiler captures & diagnostics
+*.nsys-rep
+*.qdrep
+*.sqlite
+*.npz
+*.log
+*.jsonl
+*.jsonl.*
+
+# IDE / OS junk
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
