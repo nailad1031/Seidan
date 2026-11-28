@@ -17,6 +17,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "strata/glm/kv_quant.hpp"
+
 namespace strata::glm {
 
 struct PrefixImage;   // include/strata/glm/prefix_image.hpp
@@ -146,9 +148,30 @@ static_assert(offsetof(PrefixKvInPlace, struct_size) == 0 && offsetof(PrefixKvIn
               "kv_in_place_api.h PrefixKvInPlace offsets");
 
 inline constexpr uint32_t kFastKvInPlaceVersion = 1;
+inline constexpr uint32_t kFastKvInPlaceVersionV2 = 2;
 inline constexpr uint32_t kFastKvInPlaceLayers = 12;
 
+// Quantized kv_in_place capability bitmask returned by optional export p2_prefix_kv_in_place_caps().
+// Contract for bit 1 (Q8) and bit 2 (Q4) -- never reuse these bits if any point changes; assign a new bit instead,
+// and ignore unknown bits (bit >= 3) on the engine side:
+//   1. Encoding: PrefixKvInPlace::version == 2, reserved == (quant & 0xFFu) | ((row_bytes & 0xFFFFu) << 8), top 8 bits == 0.
+//   2. Row layout: matches kv_quant.hpp (544 B/row for Q8 with 16 F16 scales at offset 512;
+//      288 B/row for Q4 with 16 F16 scales at offset 256).
+//   3. Quantization input & math: input values are rounded to F16 first (half_round), then quantized with the
+//      same Group-32 IEEE round-to-nearest-even rules as host kvq::quantize_row (kv_quant.hpp) and device
+//      kvq_group<Q> (src/glm/dsa.cu; Q4 min uses -warp_max(-x)).
+//   4. Pooled and raw key / gate buffers remain F16 in all modes.
+//   5. Finiteness: the DLL detects NaN / Inf on the rounded latent values (not only on F16 scales) and fails the call.
+inline constexpr uint32_t kFastKvCapFp16 = 1u << 0;       // 0x1: F16 (1024 B/row)
+inline constexpr uint32_t kFastKvCapQ8   = 1u << 1;       // 0x2: Group-32 symmetric int8 + F16 scale (544 B/row)
+inline constexpr uint32_t kFastKvCapQ4   = 1u << 2;       // 0x4: Group-32 symmetric nibble + F16 scale (288 B/row)
+inline constexpr uint32_t kFastKvCapKnownMask = kFastKvCapFp16 | kFastKvCapQ8 | kFastKvCapQ4;
+
+static_assert(kvq::row_bytes(kvq::kFp16) == 1024 && kvq::row_bytes(kvq::kQ8) == 544 && kvq::row_bytes(kvq::kQ4) == 288,
+              "PrefixKvInPlace v2 row_bytes must match kv_quant.hpp (1024 / 544 / 288)");
+
 using FastHasKvInPlaceFn = int (*)();
+using FastKvInPlaceCapsFn = uint32_t (*)();
 using FastRunBorrowedV3Fn = int (*)(void* handle, const char* program, const char* pack, const int32_t* tokens, int total,
                                     const int* passes, int count, const char* report, FastEmitFn emit, void* user,
                                     const PrefixBorrow* borrow, PrefixCompletion* done, const PrefixKvInPlace* kv_in_place);
@@ -157,11 +180,67 @@ using FastRunBorrowedImgV2Fn = int (*)(void* handle, const char* program, const 
                                        const PrefixBorrow* borrow, PrefixCompletion* done, const PrefixImageRows* images,
                                        const PrefixKvInPlace* kv_in_place);
 inline constexpr const char* kFastSymHasKvInPlace = "p2_prefix_has_kv_in_place";
+inline constexpr const char* kFastSymKvInPlaceCaps = "p2_prefix_kv_in_place_caps";
 inline constexpr const char* kFastSymRunV3 = "p2_prefix_run_borrowed_v3";
 inline constexpr const char* kFastSymRunImgV2 = "p2_prefix_run_borrowed_img_v2";
 
+/// Packs quantized kv_in_place v2 reserved field: (quant & 0xFF) | ((row_bytes & 0xFFFF) << 8), top 8 bits 0.
+/// Only Q8 (1) and Q4 (2) are encoded in v2; fp16 (0) always uses v1 (reserved=0) and returns 0 here.
+inline constexpr uint32_t fast_kv_in_place_pack_v2(int kvq_mode) noexcept {
+    if (kvq_mode != kvq::kQ8 && kvq_mode != kvq::kQ4) return 0u;
+    const uint32_t q = static_cast<uint32_t>(kvq_mode) & 0xFFu;
+    const uint32_t rb = static_cast<uint32_t>(kvq::row_bytes(kvq_mode)) & 0xFFFFu;
+    return q | (rb << 8);
+}
+static_assert(fast_kv_in_place_pack_v2(kvq::kQ8) == 0x00022001u, "Q8 v2 packed reserved == 1 | (544 << 8)");
+static_assert(fast_kv_in_place_pack_v2(kvq::kQ4) == 0x00012002u, "Q4 v2 packed reserved == 2 | (288 << 8)");
+static_assert(fast_kv_in_place_pack_v2(kvq::kFp16) == 0u, "v2 must never pack quant=0 (fp16 uses v1)");
+
+/// Unpacks and validates a v2 PrefixKvInPlace::reserved value (accepts only Q8/544 and Q4/288 with top 8 bits == 0).
+inline constexpr bool fast_kv_in_place_unpack_v2(uint32_t reserved, int& quant_out, uint32_t& row_bytes_out) noexcept {
+    if ((reserved >> 24) != 0u) return false;
+    const int q = static_cast<int>(reserved & 0xFFu);
+    const uint32_t rb = (reserved >> 8) & 0xFFFFu;
+    if ((q == kvq::kQ8 && rb == static_cast<uint32_t>(kvq::row_bytes(kvq::kQ8))) ||
+        (q == kvq::kQ4 && rb == static_cast<uint32_t>(kvq::row_bytes(kvq::kQ4)))) {
+        quant_out = q;
+        row_bytes_out = rb;
+        return true;
+    }
+    return false;
+}
+
+/// Pure builder for the 24-byte PrefixKvInPlace argument passed to the DLL:
+/// - kvq_mode == 0 (fp16): version=1, reserved=0 (byte-identical to v1; v2 never sends quant=0).
+/// - kvq_mode == 1 (q8) / 2 (q4): version=2, reserved=(quant | (row_bytes << 8)), top 8 bits 0.
+/// - Any other mode: returns zero-initialized struct (struct_size == 0, fail-closed).
+inline PrefixKvInPlace fast_make_kv_in_place_arg(int kvq_mode, const PrefixKvLayer* layers) noexcept {
+    PrefixKvInPlace a{};
+    if (kvq_mode == kvq::kFp16) {
+        a.struct_size = uint32_t(sizeof(PrefixKvInPlace));
+        a.version = kFastKvInPlaceVersion;
+        a.layer_count = kFastKvInPlaceLayers;
+        a.reserved = 0u;
+        a.layers = layers;
+    } else if (kvq_mode == kvq::kQ8 || kvq_mode == kvq::kQ4) {
+        a.struct_size = uint32_t(sizeof(PrefixKvInPlace));
+        a.version = kFastKvInPlaceVersionV2;
+        a.layer_count = kFastKvInPlaceLayers;
+        a.reserved = fast_kv_in_place_pack_v2(kvq_mode);
+        a.layers = layers;
+    }
+    return a;
+}
+
+/// Guard check for import_prefix: armed_quant is -1 unless armed by an in-flight fast_prefill call with the exact
+/// kvq_mode (0/1/2) sent to the DLL; accepts only when armed and matching engine_kvq_mode.
+inline constexpr bool fast_kv_in_place_import_quant_matches(int armed_quant, int engine_kvq_mode) noexcept {
+    return (armed_quant == kvq::kFp16 || armed_quant == kvq::kQ8 || armed_quant == kvq::kQ4) &&
+           armed_quant == engine_kvq_mode;
+}
+
 /// The DLL's function table.  v1's five are required; v2's two are optional (api 2 requires both); img_v1, chunk_iq, and
-/// kv_in_place (v3 / img_v2) are optional and never required (absent: old DLL behavior unchanged).
+/// kv_in_place (v3 / img_v2 / caps) are optional and never required (absent: old DLL behavior unchanged).
 struct FastPrefillApi {
     void* module = nullptr;
     FastPiOpenFn pi_open = nullptr;
@@ -178,11 +257,24 @@ struct FastPrefillApi {
     FastRunBorrowedImgV2Fn run_borrowed_img_v2 = nullptr; // R7.4 Phase 2C (optional)
     FastHasKvInPlaceFn has_kv_in_place_fn = nullptr;      // R7.4 Phase 2C (optional)
     bool kv_in_place = false;                             // probed at load: has_v2() && v3 && img_v2 && has_kv_in_place_fn() == 1
+    FastKvInPlaceCapsFn kv_in_place_caps_fn = nullptr;    // optional (absent on legacy DLLs)
+    bool has_kv_in_place_caps_export = false;             // true iff p2_prefix_kv_in_place_caps symbol was resolved
+    uint32_t kv_in_place_caps = 0;                        // probed bitmask when has_kv_in_place() && caps export present, else 0
     bool has_v1() const noexcept { return pi_open && pi_close && pi_error && run_borrowed_v1 && lease_guard_v1; }
     bool has_v2() const noexcept { return run_borrowed_v2 && lease_guard_v2; }
     bool has_img_v1() const noexcept { return run_borrowed_img_v1 != nullptr && has_v2(); }
     bool has_chunk_iq() const noexcept { return chunk_iq && has_v2(); }
     bool has_kv_in_place() const noexcept { return kv_in_place && has_v2() && run_borrowed_v3 != nullptr && run_borrowed_img_v2 != nullptr; }
+    /// Returns true when the DLL supports kv_in_place for the requested kvq_mode (0=fp16, 1=q8, 2=q4).
+    /// fp16 (mode 0) depends solely on has_kv_in_place() and never on caps; Q8/Q4 require the caps export and bit match.
+    /// Unknown bits (bit >= 3) are ignored.
+    bool supports_kv_in_place_quant(int mode) const noexcept {
+        if (!has_kv_in_place()) return false;
+        if (mode == kvq::kFp16) return true;
+        if (mode == kvq::kQ8) return has_kv_in_place_caps_export && ((kv_in_place_caps & kFastKvCapQ8) != 0u);
+        if (mode == kvq::kQ4) return has_kv_in_place_caps_export && ((kv_in_place_caps & kFastKvCapQ4) != 0u);
+        return false;
+    }
 };
 
 /// GLMNEXT-85 B1: the engine's pre-lend check of an image prompt's rows (Engine::fast_prefill_images, before the DLL

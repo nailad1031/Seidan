@@ -75,7 +75,77 @@ _PROMPT_SNAPSHOT_KEYS = ("prompt_snapshot_used", "prompt_snapshot_saved", "promp
 _PROMPT_REUSE_REASONS = frozenset(("off", "no_snapshot", "full_prefix", "image", "prompt_mismatch", "restored",
                                     "restore_failed",
                                     # W206 (GLMNEXT-26): the engine's other values (serve_protocol.hpp 555-557, 584)
-                                    "fast_restart", "image_unverified", "image_kind", "image_mismatch"))
+                                    "fast_restart", "image_unverified", "image_kind", "image_mismatch",
+                                    # GLMNEXT-32 Phase 1 (M1): the RAM prefix cache's values (other_redacted before)
+                                    "ram_cache", "ram_restore_failed"))
+# GLMNEXT-32 Phase 2 (--prefix-cache-report 1): the DONE line's prefix cache keys - decimal integers, and three enums
+_PREFIX_CACHE_DONE_KEYS = ("prefix_cache_reused", "prefix_cache_restore_us", "prefix_cache_save_us", "prefix_pin_len",
+                           "prefix_pin_saved", "prefix_pin_promoted", "prefix_pin_save_us", "prefix_cache_slots",
+                           "prefix_cache_pins", "prefix_cache_used_mib", "prefix_cache_pin_used_mib", "prefix_cache_hits",
+                           "prefix_cache_misses", "prefix_cache_evictions", "prefix_cache_pin_hits",
+                           "prefix_cache_pin_saves", "prefix_cache_pin_demotions", "prefix_cache_no_room",
+                           "prefix_cache_reserve_overrun")
+_PREFIX_CACHE_KINDS = frozenset(("none", "turn", "pin"))
+_PREFIX_PIN_REASONS = frozenset((
+    "off", "short", "no_gain", "covered", "image_clamp", "image_no_reuse", "no_lcp", "own_history", "oversized",
+    "pin_full", "promote", "lcp", "first", "hint", "fast_short_prefix", "suffix_long", "fast_unplanned",
+    "vision_full_route", "vision_prefix_route", "cancelled", "export_failed", "invalid"))
+_PREFIX_PIN_ROUTES = frozenset(("none", "current", "text_fast", "vision_prefix"))
+_PREFIX_CACHE_ENUM_KEYS = {"prefix_cache_kind": _PREFIX_CACHE_KINDS, "prefix_pin_reason": _PREFIX_PIN_REASONS,
+                           "prefix_pin_route": _PREFIX_PIN_ROUTES}
+_PREFIX_CACHE_MAX_DIGITS = 20               # a longer "number" is not a DONE value (ignored)
+# the cache's current values / cumulative counters, DONE key -> prefix_cache_state key
+_PREFIX_CACHE_STATE_KEYS = {"prefix_cache_slots": "slots", "prefix_cache_pins": "pins",
+                            "prefix_cache_used_mib": "used_mib", "prefix_cache_pin_used_mib": "pin_used_mib",
+                            "prefix_cache_hits": "hits", "prefix_cache_misses": "misses",
+                            "prefix_cache_evictions": "evictions", "prefix_cache_pin_hits": "pin_hits",
+                            "prefix_cache_pin_saves": "pin_saves", "prefix_cache_pin_demotions": "pin_demotions",
+                            "prefix_cache_no_room": "no_room"}
+_PREFIX_CACHE_CLEAR_SCOPES = ("all", "pins", "turns")
+
+
+def _prefix_cache_hit_rate(state: dict) -> float | None:
+    hits, misses = _valid_int(state.get("hits")) or 0, _valid_int(state.get("misses")) or 0
+    return round(hits / (hits + misses), 4) if hits + misses > 0 else None
+
+
+def _build_prefix_cache_subobject(last: dict) -> dict | None:
+    """GLMNEXT-32 Phase 2: the request's prefix cache fields (numbers and enum words only - never tokens or hashes).
+    save_ms is the Phase 1 prompt-end save only; pin_save_ms the pin export (M6).  None without the report keys."""
+    if not isinstance(last, dict) or "prefix_cache_kind" not in last:
+        return None
+
+    def ms(key):
+        v = _valid_int(last.get(key))
+        return round(v / 1000.0, 3) if v is not None else None
+
+    def flag(key):
+        v = _valid_int(last.get(key))
+        return bool(v) if v is not None else None
+    return {"kind": last.get("prefix_cache_kind"), "reused": _valid_int(last.get("prefix_cache_reused")),
+            "pin_len": _valid_int(last.get("prefix_pin_len")), "pin_saved": flag("prefix_pin_saved"),
+            "pin_promoted": flag("prefix_pin_promoted"), "pin_reason": last.get("prefix_pin_reason"),
+            "pin_route": last.get("prefix_pin_route"), "restore_ms": ms("prefix_cache_restore_us"),
+            "save_ms": ms("prefix_cache_save_us"), "pin_save_ms": ms("prefix_pin_save_us")}
+
+
+def _parse_prefix_cache_cleared(line: str) -> dict:
+    """INFO prefix_cache_cleared scope=<s> slots=<n> pins=<p> used_mib=<u> pin_used_mib=<q> -> a dict (numbers only)."""
+    out: dict = {}
+    for kv in line.split()[2:]:
+        k, sep, v = kv.partition("=")
+        if not sep:
+            continue
+        if k == "scope" and v in _PREFIX_CACHE_CLEAR_SCOPES:
+            out[k] = v
+        elif k in ("slots", "pins", "used_mib", "pin_used_mib") and v.isascii() and v.isdecimal() and \
+                len(v) <= _PREFIX_CACHE_MAX_DIGITS:
+            out[k] = int(v)
+    return out
+
+
+class PrefixCacheUnsupported(RuntimeError):
+    """GLMNEXT-32 Phase 2: the engine has no auto-pin prefix cache (PCACHE is not accepted): HTTP 501."""
 # W206 (b): the gamma0 engine's stdout INFO lines of the fast prefill (serve_fast_prefill.hpp 110, 139): kept in the
 # engine log and, parsed, in the request's record (only these keys; values are numbers or short tokens)
 _FAST_ROUTE_KEYS = ("use", "restart", "reason", "n", "begin", "passes", "est_s", "current_est_s", "plan_reason",
@@ -390,6 +460,7 @@ class _ReqTelemetry:
         self.mcp_rounds: int = 0
         self.prefix: dict | None = None
         self.fast_prefill: dict | None = None
+        self.prefix_cache: dict | None = None             # GLMNEXT-32 Phase 2 (--prefix-cache-report 1 only)
         self.fast_prefill_safe_mode: bool | None = None
         self.rounds_seen: int = 0
 
@@ -454,6 +525,7 @@ class _ReqTelemetry:
         if dp is not None:
             self.decode_passes = (self.decode_passes or 0) + dp
         self.prefix = _build_prefix_subobject(last)
+        self.prefix_cache = _build_prefix_cache_subobject(last)
         self.fast_prefill = _build_fast_prefill_subobject(last)
         if finish == "stop" and had_tool_calls:
             finish = "tool_calls"
@@ -544,6 +616,8 @@ class _ReqTelemetry:
         }
         if self.fast_prefill_safe_mode is not None:
             rec["fast_prefill_safe_mode"] = bool(self.fast_prefill_safe_mode)
+        if self.prefix_cache is not None:                 # GLMNEXT-32 Phase 2: only when the engine reports it
+            rec["prefix_cache"] = dict(self.prefix_cache)
         return rec
 
 
@@ -924,8 +998,11 @@ class MockEngine:
     """Replays a scripted completion (text) as token ids, one per step, then the end-of-turn token.  Given a list of
     scripts, each request gets the next one and the last one repeats (a tool call, then the answer after it)."""
 
-    def __init__(self, tokenizer, script: str | list[str], max_context: int = 32768, delay_s: float = 0.0):
+    def __init__(self, tokenizer, script: str | list[str], max_context: int = 32768, delay_s: float = 0.0,
+                 prefix_cache: bool = False):
         self.tok, self.max_context, self.delay = tokenizer, max_context, delay_s
+        self.prefix_cache = prefix_cache                  # GLMNEXT-32 Phase 2: a fake auto-pin cache (tests)
+        self.prefix_cache_clears: list[str] = []
         end = [min(tokenizer.eog_ids)] if hasattr(tokenizer, "eog_ids") else tokenizer.encode(IM_END, parse_special=True)
         self.scripts = [tokenizer.encode(x, parse_special=True) + end for x in ([script] if isinstance(script, str)
                                                                                  else script)]
@@ -944,6 +1021,15 @@ class MockEngine:
             if self.delay:
                 time.sleep(self.delay)
             yield t
+
+    def prefix_cache_clear(self, scope: str = "all", timeout_s: float = 10.0) -> dict:
+        """GLMNEXT-32 Phase 2: PrefixCacheUnsupported (501) by default; MockEngine(..., prefix_cache=True): cleared."""
+        if scope not in _PREFIX_CACHE_CLEAR_SCOPES:
+            raise ValueError("scope must be all, pins or turns")
+        if not self.prefix_cache:
+            raise PrefixCacheUnsupported("this engine has no auto-pin prefix cache")
+        self.prefix_cache_clears.append(scope)
+        return {"scope": scope, "slots": 0, "pins": 0, "used_mib": 0, "pin_used_mib": 0}
 
 
 from serve.glm_vision import VisionError
@@ -1707,6 +1793,42 @@ class StrataEngine:
             except OSError:
                 pass
 
+    def prefix_cache_clear(self, scope: str = "all", timeout_s: float = 10.0) -> dict:
+        """GLMNEXT-32 Phase 2 (M3): PCACHE CLEAR <scope> on the engine pipe; the caller holds the FIFO (between
+        requests).  -> the INFO prefix_cache_cleared values.  PrefixCacheUnsupported: no auto-pin cache (not sent, or
+        ERR expected GEN); ValueError: a bad scope; EngineDied: EOF; TimeoutError: no answer within timeout_s (a late
+        answer is applied by the next request, never taken for a token)."""
+        if scope not in _PREFIX_CACHE_CLEAR_SCOPES:
+            raise ValueError("scope must be all, pins or turns")
+        if (getattr(self, "info", {}) or {}).get("prefix_cache_pin") != 1:
+            raise PrefixCacheUnsupported("this engine has no auto-pin prefix cache (--prefix-cache-auto-pin 1)")
+        try:
+            self.proc.stdin.write(f"PCACHE CLEAR {scope}\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+        deadline = time.monotonic() + max(0.1, float(timeout_s))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("the engine did not answer PCACHE CLEAR in time")
+            try:
+                line = self.lines.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError("the engine did not answer PCACHE CLEAR in time") from None
+            if line is None:
+                self.lines.put(None)                     # the next reader sees the end too
+                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+            if line.startswith("INFO prefix_cache_cleared"):
+                return _parse_prefix_cache_cleared(line)
+            if line.startswith("ERR"):
+                text = line[4:].strip()
+                if text.startswith("expected GEN"):
+                    raise PrefixCacheUnsupported("the engine does not accept PCACHE (no auto-pin prefix cache)")
+                if text.startswith("prefix_cache_clear bad_scope"):
+                    raise ValueError("scope must be all, pins or turns")
+                raise RuntimeError(_sanitize_engine_err(text))
+
     def _parse_done(self, line):
         f = line.split()
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
@@ -1728,6 +1850,13 @@ class StrataEngine:
                 except ValueError:                       # malformed/overlong extension: keep valid DONE fields
                     continue
                 self.last[key] = count
+            # GLMNEXT-32 Phase 2 (--prefix-cache-report 1): decimal values of bounded length, enums by whitelist
+            if sep and key in _PREFIX_CACHE_ENUM_KEYS:
+                if value in _PREFIX_CACHE_ENUM_KEYS[key]:
+                    self.last[key] = value
+            elif sep and key in _PREFIX_CACHE_DONE_KEYS and value.isascii() and value.isdecimal() and \
+                    len(value) <= _PREFIX_CACHE_MAX_DIGITS:
+                self.last[key] = int(value)
         return self.last
 
     @staticmethod
@@ -1933,6 +2062,8 @@ class StrataEngine:
                     if line.startswith("INFO fast_prefill_route "):
                         reading = True                               # W229 (fix4 3): the fast prefill starts
                     self._note_info(line)                            # W206 (b)
+                elif line.startswith("INFO prefix_cache_cleared"):  # GLMNEXT-32 (M3): a PCACHE answer that came late
+                    self.prefix_cache_late_clear = _parse_prefix_cache_cleared(line)
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 t_stop = None
@@ -1948,6 +2079,8 @@ class StrataEngine:
                     line = self.lines.get()
                     if line is not None and line.startswith("INFO fast_prefill_"):
                         self._note_info(line)                        # W206 (b)
+                    if line is not None and line.startswith("INFO prefix_cache_cleared"):   # GLMNEXT-32 (M3)
+                        self.prefix_cache_late_clear = _parse_prefix_cache_cleared(line)
                     if line is not None and line.startswith("ERR"):
                         self._note_err(line[4:].strip(), allow_safe_mode=False)  # W206 (d); WP1: no strike on drain ERR
                     if line is None or line.startswith("ERR"):
@@ -2371,7 +2504,7 @@ class _GlmFrontendTiming:
 
 
 class Service:
-    def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
+    def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "glm5.3-flash",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
@@ -2404,6 +2537,84 @@ class Service:
         self.glm = hasattr(tokenizer, "eog_ids")
         self.stop_ids = set(tokenizer.eog_ids) if self.glm else set(
             tokenizer.encode(IM_END, parse_special=True) + tokenizer.encode("<|endoftext|>", parse_special=True))
+        # GLMNEXT-32 Phase 2 (M3): the prefix cache's state for /metrics and /v1/status, read and written only under
+        # status_lock (the HTTP threads never read engine.last).  None: the engine reports no prefix cache.
+        self.prefix_cache_state = self._prefix_cache_initial()
+
+    def _prefix_cache_initial(self) -> dict | None:
+        """The state after an engine start (its INFO line before READY): enabled, the budgets, every count 0."""
+        info = getattr(self.engine, "info", {}) or {}
+        if "prefix_cache_pin" not in info:
+            return None
+        state = {"enabled": True, "auto_pin": info.get("prefix_cache_pin") == 1,
+                 "budget_mib": _valid_int(info.get("prefix_cache_budget_mib")),
+                 "pin_budget_mib": _valid_int(info.get("prefix_cache_pin_budget_mib"))}
+        state.update({k: 0 for k in _PREFIX_CACHE_STATE_KEYS.values()})
+        return state
+
+    def _prefix_cache_after_restart(self) -> None:
+        """E14 (R2-N5): every engine restart (both restart paths of run()) starts with an empty cache."""
+        with self.status_lock:
+            self.prefix_cache_state = self._prefix_cache_initial()
+            if getattr(self.engine, "prefix_cache_late_clear", None) is not None:
+                self.engine.prefix_cache_late_clear = None    # a late clear of the previous engine is stale
+
+    def _note_prefix_cache(self, last: dict | None, cleared: dict | None = None) -> None:
+        """Under status_lock: a finished request's counters, or a PCACHE CLEAR's values."""
+        st = self.prefix_cache_state
+        if st is None:
+            return
+
+        def apply_cleared(values: dict | None) -> None:
+            if isinstance(values, dict):
+                for name in ("slots", "pins", "used_mib", "pin_used_mib"):
+                    v = _valid_int(values.get(name))
+                    if v is not None:
+                        st[name] = v
+
+        late = getattr(self.engine, "prefix_cache_late_clear", None)
+        if late:                                          # a clear that answered after its timeout
+            self.engine.prefix_cache_late_clear = None
+            apply_cleared(late)                           # older than this request's DONE: applied before it
+        if isinstance(last, dict):
+            for key, name in _PREFIX_CACHE_STATE_KEYS.items():
+                v = _valid_int(last.get(key))
+                if v is not None:
+                    st[name] = v
+        apply_cleared(cleared)                            # an explicit clear's answer is the newest
+
+    def prefix_cache_clear(self, scope: str = "all", fifo_timeout_s: float = 30.0) -> tuple[int, dict]:
+        """POST /v1/prefix_cache/clear (M3): PCACHE CLEAR inside the FIFO (between requests) -> (status, body).
+        200 cleared (the state updated before the answer), 400 a bad scope, 501 no auto-pin cache, 503 busy / the
+        engine gone, 504 no answer in time, 500 anything else."""
+        if not isinstance(scope, str) or scope not in _PREFIX_CACHE_CLEAR_SCOPES:
+            return 400, {"error": {"type": "invalid_request_error", "message": "scope must be all, pins or turns"}}
+        if not hasattr(self.engine, "prefix_cache_clear"):
+            return 501, {"error": {"type": "not_supported", "message": "this engine has no auto-pin prefix cache"}}
+        if not self.fifo.acquire(timeout=fifo_timeout_s):
+            return 503, {"error": {"type": "busy", "message": "the engine is busy; try again"}}
+        try:
+            try:
+                res = self.engine.prefix_cache_clear(scope, getattr(self, "prefix_cache_clear_timeout_s", 10.0))
+            except PrefixCacheUnsupported as e:
+                return 501, {"error": {"type": "not_supported", "message": str(e)}}
+            except ValueError as e:
+                return 400, {"error": {"type": "invalid_request_error", "message": str(e)}}
+            except EngineDied as e:
+                return 503, {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}}
+            except TimeoutError as e:
+                return 504, {"error": {"type": "timeout", "message": str(e)}}
+            except Exception:                             # noqa: BLE001 - never the engine's raw text to the client
+                return 500, {"error": {"type": "server_error", "message": "the prefix cache could not be cleared"}}
+            with self.status_lock:
+                self._note_prefix_cache(None, res)
+                st = dict(self.prefix_cache_state) if self.prefix_cache_state is not None else {}
+            body = {"cleared": scope, "slots": st.get("slots", res.get("slots")), "pins": st.get("pins", res.get("pins")),
+                    "used_mib": st.get("used_mib", res.get("used_mib")),
+                    "pin_used_mib": st.get("pin_used_mib", res.get("pin_used_mib"))}
+            return 200, body
+        finally:
+            self.fifo.release()
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
@@ -2535,6 +2746,7 @@ class Service:
             s = dict(self.status)
             hist = list(self.history)
             totals = dict(self.totals)
+            pcs = dict(self.prefix_cache_state) if self.prefix_cache_state is not None else None   # GLMNEXT-32
         now = time.time()
         progress = getattr(self.engine, "progress", None)
         if s.get("busy") and s.get("first_token") is None:
@@ -2560,10 +2772,16 @@ class Service:
                      if hasattr(self.engine, "unusable_state") else {}),
                   **({"fast_prefill_safe_mode": sm} if sm is not None else {})}   # GLMNEXT-83 WP1 (§3.1.6)
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
-        return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
-                "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
-                "hardware_static":
-                tel["static"], "history": tel["history"], "time": now}
+        out = {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
+               "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
+               "hardware_static":
+               tel["static"], "history": tel["history"], "time": now}
+        if pcs is not None:                               # GLMNEXT-32 Phase 2: only when the engine reports a cache
+            out["prefix_cache"] = {k: pcs.get(k) for k in ("used_mib", "slots", "pins", "pin_used_mib", "hits", "misses")}
+            out["prefix_cache"]["hit_rate"] = _prefix_cache_hit_rate(pcs)
+            out["prefix_cache"].update({k: pcs.get(k) for k in ("evictions", "pin_hits", "pin_saves", "pin_demotions",
+                                                                "no_room")})
+        return out
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
@@ -2572,6 +2790,7 @@ class Service:
         with self.status_lock:
             s, totals = dict(self.status), dict(self.totals)
             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
+            pcs = dict(self.prefix_cache_state) if self.prefix_cache_state is not None else None   # GLMNEXT-32
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
         hw, static = tel.get("now") or {}, tel.get("static") or {}
 
@@ -2580,7 +2799,7 @@ class Service:
 
         busy, ctx = bool(s.get("busy")), self.engine.max_context
         images = self.vision is not None
-        return {
+        out = {
             "service": "seidan", "model": self.model,
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
@@ -2599,6 +2818,13 @@ class Service:
                         "temp_c": hw.get("gpu_temp"), "power_w": hw.get("gpu_power")} if static.get("gpu_name") else None,
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
+        if pcs is not None:                               # GLMNEXT-32 Phase 2: only when the engine reports a cache
+            out["prefix_cache"] = {"enabled": True, "auto_pin": bool(pcs.get("auto_pin")),
+                                   "budget_gib": scaled(pcs.get("budget_mib"), 1024, 2),
+                                   "used_gib": scaled(pcs.get("used_mib"), 1024, 2),
+                                   "slots": pcs.get("slots"), "pinned": pcs.get("pins"),
+                                   "hit_rate": _prefix_cache_hit_rate(pcs)}
+        return out
 
     def prepare(self, messages, tools, kwargs, max_new=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
@@ -2747,7 +2973,9 @@ class Service:
                 **({"prefix_diag": last["prefix_diag"]} if "prefix_diag" in last else {}),
                 **({"fast_prefill": last["fast_prefill"]} if "fast_prefill" in last else {}),   # W206 (b)
                 **({"frontend": frontend_fields} if frontend_fields is not None else {}),
-                **({"transfers": timings["transfers"]} if timings and "transfers" in timings else {})})
+                **({"transfers": timings["transfers"]} if timings and "transfers" in timings else {}),
+                **({"prefix_cache": pc_sub} if (pc_sub := _build_prefix_cache_subobject(last)) else {})})   # GLMNEXT-32
+            self._note_prefix_cache(last)                 # GLMNEXT-32 Phase 2 (M3)
             t = self.totals
             t["requests"] += 1
             t["prompt_tokens"] += len(ids)
@@ -2858,6 +3086,7 @@ class Service:
                         else:
                             self.engine.restart()
                         print("the engine is running again", flush=True)
+                        self._prefix_cache_after_restart()   # GLMNEXT-32 (E14, R2-N5): a new process, an empty cache
                         if tel is not None:
                             tel.engine_restarted = True      # R5.1.1: a restart that worked (a failed one: err_code)
                     # Snapshot only after FIFO admission/restart: a preceding queued request may have finished.
@@ -3516,6 +3745,22 @@ def make_handler(svc: Service):
                         pass
                     svc.emit_telemetry(tel, self._resp_status)
 
+        def _prefix_cache_clear(self):
+            """POST /v1/prefix_cache/clear {"scope": "all"|"pins"|"turns"} (default all)."""
+            try:
+                raw = self._read_body()
+                if raw is None:
+                    return
+                req = json.loads(raw or b"{}")
+            except ValueError:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": "the body must be JSON"}})
+                return
+            if not isinstance(req, dict):
+                self._json(400, {"error": {"type": "invalid_request_error", "message": "the body must be a JSON object"}})
+                return
+            code, body = svc.prefix_cache_clear(req.get("scope", "all"))
+            self._json(code, body)
+
         def _tel_error(self, e, context=""):
             """R5.1.1: a fixed err_code for this request (the first one wins; never the exception's text)."""
             tel = getattr(self, "_tel", None)
@@ -3548,6 +3793,9 @@ def make_handler(svc: Service):
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             if path == "/settings":
                 self._settings()
+                return
+            if path == "/v1/prefix_cache/clear":             # GLMNEXT-32 Phase 2 (M3)
+                self._prefix_cache_clear()
                 return
             self._sse_started = False                        # W134: _sse() sets it; after that no status can go out
             try:
@@ -4055,7 +4303,6 @@ def main() -> int:
                                   "(\"0,2\"; also \"gpu\" in the config)")
     ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
                     help="pack tokenizer directory (falls back to a byte tokenizer if absent)")
-    ap.add_argument("--open", action="store_true", help="open the local page in the browser once the model is ready")
     ap.add_argument("--fit-max-tokens", action="store_true",
                     help="clamp max_tokens to the remaining context instead of rejecting the request "
                          "(default: reject with 400, like llama.cpp; also \"fit_max_tokens\": true in the config)")

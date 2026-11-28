@@ -16,19 +16,41 @@
 //   6. Safe fallback & engine invariants: restore failure falls back cleanly (aged_heat_reset == false), save failure /
 //      bad_alloc continues cleanly without resetting engine, MTP cumulative counters stay synchronized, never downgrade
 //      from longer live resident/snapshot state, structured INFO prefix_cache log format check.
+// GLMNEXT-32 Phase 2 (auto-pin; the Phase 2 design, sec. 5.1):
+//   T7  PrefixPinPlanner: chained-hash LCP (binary search = brute force), own history, snap / align, image clamp,
+//       min_tokens / gain / covered / promote_end, pin_first (M2), observe, the CLI value parsers.
+//   T8  PrefixCache classes: I1-I4, soft split, pin_max, the decayed score (hot / cold, grace, First), probation,
+//       distinct-suffix promotion, AlreadyPresent promotion, SkippedNoRoom (put and reserve), reserve / commit / cancel
+//       and the overrun settle, clear(scope), side-effect-free queries, block-hash byte accounting, P == 0 == Phase 1.
+//   T9  Sequence split prefill on every route (forward, prompt step, Text FastPF prefix / no split / unplanned / how 3
+//       refused and failed), Phase B short pass, promote_end, cancel in Phase A / B, observe on every return path,
+//       export failure / bad_alloc, prefix_cache_reused == (prefix_cache_used ? reused : 0), digest rows (N4).
+//   T10 Vision: text pin from an image request, clamp, image_no_reuse (X1), Option B1 / Option A (split_eff = B,
+//       B == split, B < split without the conditions), no double read of [0, split).
+//   T11 CLI / env values (the parsers, the --context bounds of options(): explicit > context refused, defaults
+//       clamped; serve.cpp's options() itself is checked by the serve build).
+//   T12 auto-pin OFF: the Phase 1 scenarios through PrefixCache(PrefixCacheConfig{P = 0}) equal PrefixCache(T);
+//       the report lines.
+//   T13 2,000 pseudo-random requests (3 systems, 10 conversations, rollbacks, images, cancels, fast refused / failed,
+//       PCACHE CLEAR) with I1-I4, the oracle and the reuse definition checked after every request.
 #include "strata/glm/prefix_cache.hpp"
+#include "strata/glm/prefix_pin_planner.hpp"
 #include "serve_protocol.hpp"
 #include "serve_fast_prefill.hpp"
+#include "prefix_cache_report.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -150,6 +172,14 @@ struct FakeEngine {
     bool throw_bad_alloc_save = false;
     bool fast_on = true;
     double fast_plan_est_s = 12.0;    // realistic ~12s fast prefill estimate for 64K
+    // GLMNEXT-32 Phase 2 test controls
+    int prompt_steps = 0;             // prompt_step calls
+    int stop_at_prompt_step = 0;      // > 0: the call with this count sets *stop_flag and answers cancelled
+    std::atomic<bool>* stop_flag = nullptr;
+    bool fail_prompt_step = false;    // answers false without a stop (Sequence throws: an ERR request)
+    std::string fast_mode = "fast";   // fast | refused (nothing changed) | failed (reset) | cancelled (reset)
+    int plan_refuse_n = -1;           // fast_prefill_plan(n) answers ok = false for this n
+    std::vector<int> fast_reads;      // n of every fast_prefill call
 
     int64_t position() const { return int64_t(fed.size()); }
     void reset() {
@@ -176,6 +206,12 @@ struct FakeEngine {
 
     bool prompt_step(const Request& r, size_t begin, std::vector<float>& logits, FakeStats* st, std::string& err,
                      const std::atomic<bool>& stop) {
+        ++prompt_steps;
+        if (fail_prompt_step) { err = "injected prompt failure"; return false; }
+        if (stop_flag && stop_at_prompt_step > 0 && prompt_steps >= stop_at_prompt_step) {
+            stop_at_prompt_step = 0;
+            stop_flag->store(true);
+        }
         if (stop.load()) { err = "canceled"; return false; }
         if (begin != fed.size()) { err = "begin != position"; return false; }
         ImgFixture images;
@@ -236,11 +272,18 @@ struct FakeEngine {
         p.ok = true; p.lend_cap = 1000000; p.need = 1000;
         p.passes = {n};
         p.est_s = fast_plan_est_s;
+        if (n == plan_refuse_n) { p.ok = false; p.passes.clear(); p.reason = "test_refused"; }
         return p;
     }
     bool fast_prefill(const int32_t* ids, int n, std::vector<float>& logits, FakeStats* st, std::string&,
                       const std::atomic<bool>*, FastPrefillInfo* info) {
         ++fast_calls;
+        fast_reads.push_back(n);
+        if (fast_mode != "fast") {
+            if (fast_mode != "refused") reset();
+            if (info) { info->route = fast_mode; info->reason = "test"; }
+            return false;
+        }
         reset();
         for (int i = 0; i < n; ++i) { fed.push_back(ids[i]); mix(uint64_t(ids[i])); }
         logits_from(state, logits);
@@ -263,8 +306,13 @@ struct Rig {
     bool allow_approx_lookup = true;
     Sequence<FakeEngine, FakeStats> q;
 
+    // Phase 1: PrefixCache(budget).  GLMNEXT-32 Phase 2: PrefixCache(PrefixCacheConfig) (auto-pin tests).
     explicit Rig(uint64_t cache_budget_bytes, bool ipr = true, bool snapshots = true, bool with_mtp = false)
-        : cache(cache_budget_bytes),
+        : Rig(PrefixCache(cache_budget_bytes), ipr, snapshots, with_mtp) {}
+    explicit Rig(const PrefixCacheConfig& cache_config, bool ipr = true, bool snapshots = true, bool with_mtp = false)
+        : Rig(PrefixCache(cache_config), ipr, snapshots, with_mtp) {}
+    Rig(PrefixCache&& c, bool ipr, bool snapshots, bool with_mtp)
+        : cache(std::move(c)),
           q(e, 262144, 4096, {},
             with_mtp
                 ? Sequence<FakeEngine, FakeStats>::MtpStep(
@@ -396,8 +444,12 @@ struct Rig {
 
     Result run(const Request& r, std::vector<int32_t>* out = nullptr) {
         std::atomic<bool> stop{false};
-        return q.run(r, stop, [](size_t, size_t) {}, [&](int32_t tok) { if (out) out->push_back(tok); });
+        e.stop_flag = &stop;
+        struct Clear { std::atomic<bool>*& f; ~Clear() { f = nullptr; } } clear_flag{e.stop_flag};
+        return q.run(r, stop, [this](size_t a, size_t b) { pp.emplace_back(a, b); },
+                     [&](int32_t tok) { if (out) out->push_back(tok); });
     }
+    std::vector<std::pair<size_t, size_t>> pp;   // every PP (read, total) of the requests run
 };
 
 static std::vector<int32_t> oracle_tokens(const Request& r) {
@@ -875,6 +927,1261 @@ static void test_safe_fallback_and_invariants() {
     }
 }
 
+// ===================================================================================================================
+// GLMNEXT-32 Phase 2 (auto-pin) host tests
+// ===================================================================================================================
+
+constexpr int32_t kEnd = 14;          // the test's boundary token (<|im_end|>); mk_ids never produces 7 (image) or 14
+constexpr int32_t kAsst = 15;         // an assistant header token after a user turn
+
+static std::vector<int32_t> mk_ids(size_t n, uint32_t salt) {
+    std::vector<int32_t> v(n);
+    uint32_t x = 2166136261u ^ (salt * 16777619u + 1u);
+    for (auto& t : v) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        int32_t k = int32_t(x % 13u);
+        if (k >= 7) ++k;              // 0..6, 8..13
+        t = k;
+    }
+    return v;
+}
+static std::vector<int32_t> sys_block(size_t n, uint32_t salt) {   // ... <|im_end|>
+    auto v = mk_ids(n - 1, salt);
+    v.push_back(kEnd);
+    return v;
+}
+static std::vector<int32_t> user_turn(size_t n, uint32_t salt) {   // ... <|im_end|> <assistant>
+    auto v = mk_ids(n - 2, salt);
+    v.push_back(kEnd);
+    v.push_back(kAsst);
+    return v;
+}
+static std::vector<int32_t> cat(std::vector<int32_t> a, const std::vector<int32_t>& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+static Request text_req(std::vector<int32_t> ids, int max_new = 3) {
+    Request r;
+    r.max_new = max_new;
+    r.ids = std::move(ids);
+    return r;
+}
+static PrefixPinPlannerConfig test_planner_cfg(bool pin_first = false) {
+    PrefixPinPlannerConfig c;
+    c.min_tokens = 256;
+    c.min_gain = 256;
+    c.align = 64;
+    c.snap_window = 8192;
+    c.history = 16;
+    c.pin_first = pin_first;
+    c.first_min_suffix = 32;
+    c.boundary_ids = {kEnd};
+    return c;
+}
+static PrefixCacheConfig test_cache_cfg(uint64_t T = uint64_t(64) << 20, uint64_t P = uint64_t(16) << 20, size_t M = 4) {
+    PrefixCacheConfig c;
+    c.budget_bytes = T;
+    c.pin_budget_bytes = P;
+    c.pin_max = M;
+    c.block_hash = true;
+    return c;
+}
+static bool reuse_def_ok(const Result& r) {
+    return r.prefix_cache_reused == (r.prefix_cache_used ? r.reused : 0) && ((r.prefix_cache_kind == 0) == !r.prefix_cache_used);
+}
+
+// The serve.cpp auto-pin hooks on a Rig (the same calls: plan + admission, contains -> reserve -> export -> commit,
+// promote, note_restored on a restore, observe + tick).
+struct PinEnv {
+    Rig& rig;
+    PrefixPinPlanner planner;
+    uint64_t seq = 0;                 // requests observed (the current request is seq + 1)
+    const std::vector<int32_t>* req_ids = nullptr;
+    int observed = 0;
+    int pin_saves = 0;
+    PinEnv(Rig& r, PrefixPinPlannerConfig pc) : rig(r), planner(std::move(pc)) { install(); }
+    PinEnv(const PinEnv&) = delete;
+    PinEnv& operator=(const PinEnv&) = delete;
+
+    uint64_t expected(size_t n) const {
+        return uint64_t(sizeof(PrefixCacheEntry)) + 1024 + rig.e.payload_fixed_bytes + uint64_t(n) * (rig.e.payload_bytes_per_tok + 5);
+    }
+    static std::vector<PrefixImageSpan> to_cs(const std::vector<ImageSpan>& in) {
+        std::vector<PrefixImageSpan> out;
+        for (const auto& sp : in) out.push_back({sp.begin, sp.count, sp.digest});
+        return out;
+    }
+    bool export_into(const std::vector<int32_t>& ids, const std::vector<float>& lg, std::vector<PrefixImageSpan> cs,
+                     PrefixPrecision prec, PrefixEntryClass cls, PrefixPinOrigin origin, std::string& err) {
+        auto rv = rig.cache.reserve(expected(ids.size()), cls, origin, seq + 1);
+        if (rv.status != PrefixCachePutStatus::Stored) return false;
+        try {
+            PrefixImage img;
+            if (!rig.e.export_prefix(img, err)) { rig.cache.cancel(rv); return false; }
+            img.set("tokens_sha256", prefix_tokens_sha256(ids.data(), ids.size()));
+            const auto res = rig.cache.commit(rv, ids, std::move(cs), lg, std::move(img), prec, seq + 1);
+            if (res.status == PrefixCachePutStatus::Stored || res.status == PrefixCachePutStatus::UpgradedExact) return true;
+            if (res.status == PrefixCachePutStatus::AlreadyPresent) {
+                const PrefixCacheEntry* e = rig.cache.find_by_id(res.id);
+                return cls == PrefixEntryClass::Turn || (e && e->cls == PrefixEntryClass::Pinned);
+            }
+            return false;
+        } catch (...) {
+            rig.cache.cancel(rv);
+            throw;
+        }
+    }
+    void install() {
+        auto& q = rig.q;
+        q.prefix_cache_lookup = [this](const std::vector<int32_t>& ids, const std::vector<ImageSpan>& cur, size_t min_len) {
+            req_ids = &ids;
+            const auto m = rig.cache.best_match(ids, to_cs(cur), rig.allow_approx_lookup, min_len);
+            Sequence<FakeEngine, FakeStats>::PrefixCacheHit out;
+            if (!m.hit) return out;
+            out.hit = true;
+            out.id = m.id;
+            out.len = m.matched_len;
+            out.approximate = m.precision != PrefixPrecision::Exact;
+            out.pinned = m.entry && m.entry->cls == PrefixEntryClass::Pinned;
+            return out;
+        };
+        auto phase1_restore = q.prefix_cache_restore;
+        q.prefix_cache_restore = [this, phase1_restore](uint64_t id, std::vector<int32_t>& ids, std::vector<float>& lg,
+                                                        std::vector<ImageSpan>& sp, bool& approx, std::string& err) {
+            const bool ok = phase1_restore(id, ids, lg, sp, approx, err);
+            if (ok && req_ids) rig.cache.note_restored(id, *req_ids, seq + 1);
+            return ok;
+        };
+        q.prefix_cache_save = [this](const std::vector<int32_t>& ids, const std::vector<float>& lg,
+                                     const std::vector<ImageSpan>& sp, bool approx, std::string& err) {
+            const PrefixPrecision prec = approx ? PrefixPrecision::FastPrefillApprox : PrefixPrecision::Exact;
+            auto cs = to_cs(sp);
+            if (rig.cache.contains_equivalent(ids, cs, prec, true)) return false;
+            return export_into(ids, lg, std::move(cs), prec, PrefixEntryClass::Turn, PrefixPinOrigin::None, err);
+        };
+        q.prefix_pin_plan = [this](const Request& req, const std::vector<ImageSpan>& spans, bool spans_ok, size_t reused) {
+            Sequence<FakeEngine, FakeStats>::PrefixPinDecision d;
+            size_t first_image = req.ids.size();
+            bool image_ok = true;
+            if (!req.vision_path.empty()) {
+                image_ok = rig.q.image_prefix_reuse && spans_ok && !spans.empty();
+                if (image_ok) first_image = size_t(spans.front().begin);
+            }
+            const size_t covered = image_ok ? rig.cache.longest_pinned_prefix(req.ids, to_cs(spans)) : 0;
+            const PinPlan p = planner.plan(req.ids, first_image, image_ok, reused, covered);
+            d.split = p.B;
+            d.promote_end = p.promote_end;
+            d.origin = uint8_t(p.origin);
+            d.reason = p.reason;
+            if (p.B > 0) {
+                const auto adm = rig.cache.can_admit_pin(prefix_reserve_bytes(expected(p.B), rig.cache.config()), p.origin, seq + 1);
+                if (!adm.ok) { d.split = 0; d.reason = adm.reason; }
+            }
+            return d;
+        };
+        q.prefix_pin_save = [this](const std::vector<int32_t>& pre, const std::vector<float>& lg, bool approx, uint8_t origin,
+                                   std::string& err) {
+            const PrefixPrecision prec = approx ? PrefixPrecision::FastPrefillApprox : PrefixPrecision::Exact;
+            if (const PrefixCacheEntry* e = rig.cache.find_equivalent(pre)) {
+                if (e->cls == PrefixEntryClass::Pinned) return true;
+                if (e->precision == PrefixPrecision::Exact || prec == PrefixPrecision::FastPrefillApprox)
+                    return rig.cache.promote_to_pin(e->id, PrefixPinOrigin(origin), seq + 1);
+            }
+            const bool ok = export_into(pre, lg, {}, prec, PrefixEntryClass::Pinned, PrefixPinOrigin(origin), err);
+            if (ok) ++pin_saves;
+            return ok;
+        };
+        q.prefix_pin_promote = [this](const std::vector<int32_t>& ids, uint8_t origin) {
+            const PrefixCacheEntry* e = rig.cache.find_equivalent(ids);
+            if (!e || e->cls == PrefixEntryClass::Pinned) return false;
+            return rig.cache.promote_to_pin(e->id, PrefixPinOrigin(origin), seq + 1);
+        };
+        q.prefix_pin_observe = [this](const Request& req, const Result&, const std::vector<ImageSpan>& spans, bool spans_ok) {
+            ++observed;
+            size_t len = req.ids.size();
+            if (!req.vision_path.empty())
+                len = rig.q.image_prefix_reuse && spans_ok && !spans.empty() && spans.front().begin > 0 ? size_t(spans.front().begin) : 0;
+            planner.observe(req.ids, len);
+            ++seq;
+            rig.cache.tick_request(seq);
+            req_ids = nullptr;
+        };
+    }
+};
+
+// The serve.cpp fast hooks (text, the pin prefix, Option A with and without split_eff) on a Rig.
+struct FastEnv {
+    FastPromptDriver<FakeEngine, FakeStats> d;
+    std::vector<std::string> lines;
+    FastEnv(Rig& rig, FastRouteConfig c, bool vision_prefix = false, bool pin_vision = true)
+        : d(rig.e, c, [this](const std::string& l) { lines.push_back(l); }) {
+        auto& q = rig.q;
+        q.fast_prompt_decide = [this](const Request& r, size_t b) { return d.decide(r.ids, b, !r.vision_path.empty()); };
+        q.fast_prompt = [this](const Request& r, std::vector<float>& lg, FakeStats& st, std::string& e,
+                               const std::atomic<bool>& stop, const std::function<void(size_t, size_t)>& pp) {
+            return d.run(r.ids, lg, st, e, stop, pp);
+        };
+        q.fast_prompt_prefix = [this](const Request& r, size_t B, std::vector<float>& lg, FakeStats& st, std::string& e,
+                                      const std::atomic<bool>& stop, const std::function<void(size_t, size_t)>& pp) {
+            return d.run_prefix(r.ids, B, lg, st, e, stop, pp);
+        };
+        q.pin_fast_min = size_t(c.min_tokens);
+        if (vision_prefix) {
+            q.fast_vision_decide = [this](const Request& r, size_t b, size_t sp) { return d.decide_vision(r.ids, b, sp); };
+            q.fast_vision_prompt = [this](const Request& r, size_t sp, std::vector<float>& lg, FakeStats& st, std::string& e,
+                                          const std::atomic<bool>& stop, const std::function<void(size_t, size_t)>& pp) {
+                return d.run_vision(r.ids, sp, lg, st, e, stop, pp);
+            };
+            if (pin_vision) {
+                q.fast_vision_pin_decide = [this](const Request& r, size_t b, size_t sp) { return d.decide_vision(r.ids, b, sp, true); };
+                q.fast_vision_pin_prompt = [this](const Request& r, size_t sp, std::vector<float>& lg, FakeStats& st,
+                                                  std::string& e, const std::atomic<bool>& stop,
+                                                  const std::function<void(size_t, size_t)>& pp) {
+                    return d.run_vision(r.ids, sp, lg, st, e, stop, pp, true);
+                };
+            }
+        }
+    }
+    int count(const std::string& sub) const {
+        int n = 0;
+        for (const auto& l : lines) if (has(l, sub)) ++n;
+        return n;
+    }
+};
+static FastRouteConfig test_fast_cfg(int min_tokens = 512) {
+    FastRouteConfig c;
+    c.min_tokens = min_tokens;
+    c.max_tokens = 131072;
+    c.max_passes = 8;
+    c.base_tps = 600.0;
+    return c;
+}
+static int decode_fed(const Result& r) { return r.generated > 0 ? r.generated - 1 : 0; }
+
+// ---- T7 -------------------------------------------------------------------------------------------------------------
+static void test_t7_planner() {
+    // common_blocks (binary search) == brute force over random chains with a divergence point
+    std::mt19937 rng(7);
+    for (int it = 0; it < 200; ++it) {
+        const size_t n = 64 * (1 + rng() % 40) + rng() % 64;
+        auto a = mk_ids(n, 3);
+        auto b = a;
+        const size_t div = rng() % (n + 1);
+        if (div < n) b[div] = (b[div] + 1) % 13;
+        if (rng() % 3 == 0) b.resize(rng() % (n + 1));
+        std::vector<uint64_t> ha, hb;
+        prefix_block_chain(a.data(), a.size(), ha);
+        prefix_block_chain(b.data(), b.size(), hb);
+        size_t brute = 0;
+        while (brute < ha.size() && brute < hb.size() && ha[brute] == hb[brute]) ++brute;
+        size_t eq = 0;
+        while (eq < a.size() && eq < b.size() && a[eq] == b[eq]) ++eq;
+        const size_t got = PrefixPinPlanner::common_blocks(ha, hb);
+        if (got != brute || got != eq / 64) {
+            check(false, "T7 common_blocks == brute force == floor(lcp / 64)");
+            break;
+        }
+    }
+    check(true, "T7 common_blocks binary search over 200 random chains");
+
+    const auto S = sys_block(1024, 1);
+    const auto A = cat(S, user_turn(300, 11));
+    const auto B = cat(S, user_turn(280, 12));
+    {   // LCP at a block boundary, snapped to the boundary token at 1023 (B = 1024)
+        PrefixPinPlanner pl(test_planner_cfg());
+        auto p0 = pl.plan(A, A.size(), true, 0, 0);
+        check(p0.B == 0 && std::string(p0.reason) == "no_lcp", "T7 empty history -> no_lcp");
+        pl.observe(A, A.size());
+        auto p = pl.plan(B, B.size(), true, 0, 0);
+        check(p.B == 1024 && p.lcp == 1024 && p.origin == PrefixPinOrigin::Lcp && std::string(p.reason) == "lcp",
+              "T7 LCP 1024 snapped to the boundary -> B = 1024 (lcp)");
+        // the same conversation's next turn: own history only
+        auto A2 = cat(A, user_turn(100, 33));
+        PrefixPinPlanner own(test_planner_cfg());
+        own.observe(A, A.size());
+        auto pown = own.plan(A2, A2.size(), true, 0, 0);
+        check(pown.B == 0 && std::string(pown.reason) == "own_history", "T7 X2: own previous turn is not evidence");
+        // a short (64..127-token) unrelated prompt in the history: lcp 0 is no_lcp, not own_history
+        PrefixPinPlanner shortp(test_planner_cfg());
+        shortp.observe(mk_ids(100, 77), 100);
+        auto pshort = shortp.plan(B, B.size(), true, 0, 0);
+        check(pshort.B == 0 && pshort.lcp == 0 && std::string(pshort.reason) == "no_lcp",
+              "T7 X2: a short unrelated history entry (lcp 0) is no_lcp, not own_history");
+        // gain / covered / short
+        auto pg = pl.plan(B, B.size(), true, 900, 0);
+        check(pg.B == 0 && std::string(pg.reason) == "no_gain", "T7 reused 900 + gain 256 > 1024 -> no_gain");
+        auto pc = pl.plan(B, B.size(), true, 0, 1000);
+        check(pc.B == 0 && std::string(pc.reason) == "covered", "T7 a pin of 1000 covers B = 1024 -> covered");
+        auto pc0 = pl.plan(B, B.size(), true, 0, 600);
+        check(pc0.B == 1024, "T7 a pin of 600 does not cover 1024 (600 + 256 < 1024)");
+        PrefixPinPlanner sh(test_planner_cfg());
+        const auto S2 = sys_block(200, 2);
+        sh.observe(cat(S2, user_turn(300, 1)), 500);
+        auto ps = sh.plan(cat(S2, user_turn(300, 2)), 500, true, 0, 0);
+        check(ps.B == 0 && std::string(ps.reason) == "short", "T7 LCP below min_tokens -> short");
+        // image clamp / image_no_reuse
+        auto pi = pl.plan(B, 700, true, 0, 0);
+        check(pi.B == 640 && pi.lcp == 1024, "T7 image at 700: clamp to 700, align 64 -> B = 640");
+        auto pi2 = pl.plan(B, 200, true, 0, 0);
+        check(pi2.B == 0 && std::string(pi2.reason) == "image_clamp", "T7 image at 200: clamp below min_tokens -> image_clamp");
+        auto pn = pl.plan(B, 700, false, 0, 0);
+        check(pn.B == 0 && std::string(pn.reason) == "image_no_reuse", "T7 X1: image_ok false -> image_no_reuse");
+        // B == N -> promote_end (no split)
+        auto pe = pl.plan(S, S.size(), true, 0, 0);
+        check(pe.B == 0 && pe.promote_end && std::string(pe.reason) == "promote", "T7 B == N -> promote_end");
+        auto pe2 = pl.plan(S, S.size(), true, 0, 900);
+        check(!pe2.promote_end && std::string(pe2.reason) == "covered", "T7 R2-N3: covered is checked before promote_end");
+    }
+    {   // snap: no boundary token below B_raw -> align; snap_window 0; align 2048
+        auto c = test_planner_cfg();
+        c.snap_window = 0;
+        PrefixPinPlanner pl(c);
+        const auto S3 = mk_ids(1500, 5);          // no boundary token at all
+        pl.observe(cat(S3, user_turn(300, 1)), 1800);
+        auto p = pl.plan(cat(S3, user_turn(300, 2)), 1800, true, 0, 0);
+        check(p.B == 1472 && p.lcp == 1472, "T7 snap 0: B = floor(1472 / 64) * 64");
+        auto c2 = test_planner_cfg();
+        c2.align = 1024;
+        PrefixPinPlanner pa(c2);
+        pa.observe(cat(S3, user_turn(300, 1)), 1800);
+        auto p2 = pa.plan(cat(S3, user_turn(300, 2)), 1800, true, 0, 0);
+        check(p2.B == 1024, "T7 align 1024 without a boundary: B = 1024");
+        // a boundary outside the snap window -> align
+        auto c3 = test_planner_cfg();
+        c3.snap_window = 100;
+        PrefixPinPlanner pw(c3);
+        auto S4 = sys_block(600, 7);              // boundary at 599
+        auto S4x = cat(S4, mk_ids(900, 8));       // shared up to 1500
+        pw.observe(cat(S4x, user_turn(100, 1)), 1600);
+        auto p3 = pw.plan(cat(S4x, user_turn(100, 2)), 1600, true, 0, 0);
+        check(p3.B == 1472, "T7 boundary 873 tokens below B_raw (window 100) -> align 1472");
+        auto c4 = test_planner_cfg();
+        c4.snap_window = 8192;
+        PrefixPinPlanner pw2(c4);
+        pw2.observe(cat(S4x, user_turn(100, 1)), 1600);
+        auto p4 = pw2.plan(cat(S4x, user_turn(100, 2)), 1600, true, 0, 0);
+        check(p4.B == 600, "T7 boundary inside the window -> B_snap = 600");
+    }
+    {   // pin_first (M2)
+        PrefixPinPlanner pf(test_planner_cfg(true));
+        auto p = pf.plan(A, A.size(), true, 0, 0);
+        check(p.B == 1024 && p.origin == PrefixPinOrigin::First && std::string(p.reason) == "first",
+              "T7 pin_first: the end of the system block (B_sys = 1024)");
+        auto single = user_turn(3000, 4);         // one boundary (the user turn's end)
+        auto p1 = pf.plan(single, single.size(), true, 0, 0);
+        check(p1.B == 0, "T7 M2: a single turn without a system block (one boundary) -> no pin");
+        auto shortsuf = cat(S, user_turn(20, 5)); // N - B_sys = 20 < 32
+        auto p2 = pf.plan(shortsuf, shortsuf.size(), true, 0, 0);
+        check(p2.B == 0, "T7 M2: N - B_sys < first_min_suffix -> no pin");
+        auto p3 = pf.plan(A, 900, true, 0, 0);
+        check(p3.B == 0 && std::string(p3.reason) == "image_clamp", "T7 pin_first behind the first image -> image_clamp");
+    }
+    {   // observe: history bound, duplicates, image sketch
+        auto c = test_planner_cfg();
+        c.history = 3;
+        PrefixPinPlanner pl(c);
+        for (uint32_t i = 0; i < 5; ++i) pl.observe(cat(sys_block(512, 100 + i), user_turn(100, i)), 612);
+        check(pl.history_size() == 3, "T7 observe keeps at most `history` sketches");
+        pl.observe(cat(sys_block(512, 104), user_turn(100, 4)), 612);
+        check(pl.history_size() == 3, "T7 observe: the same sketch only moves to the front");
+        pl.observe(A, 0);
+        check(pl.history_size() == 3, "T7 observe(len 0) registers nothing (unverified image)");
+        PrefixPinPlanner im(test_planner_cfg());
+        im.observe(A, 1024);                      // an image request cut at its first image (1024)
+        auto p = im.plan(B, B.size(), true, 0, 0);
+        check(p.B == 0 && std::string(p.reason) == "own_history",
+              "T7 an image sketch cut at the first image: a later prompt containing it is own history");
+        im.clear();
+        check(im.history_size() == 0, "T7 clear() drops the sketches");
+    }
+}
+
+// ---- T11 (the value parsers) ----------------------------------------------------------------------------------------
+static void test_t11_cli_values() {
+    auto ids = parse_prefix_pin_boundary_ids("151336,151329,151336");
+    check(ids.size() == 2 && ids[0] == 151336 && ids[1] == 151329, "T11 boundary ids: parsed, duplicates dropped");
+    for (const char* bad : {"", ",1", "1,", "1,,2", "-1", "+3", "a", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17", "99999999999"}) {
+        bool threw = false;
+        try { (void)parse_prefix_pin_boundary_ids(bad); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, std::string("T11 boundary ids reject '") + bad + "'");
+    }
+    check(prefix_pin_boundary_ids_in_vocab({1, 2}, 3) && !prefix_pin_boundary_ids_in_vocab({1, 3}, 3),
+          "T11 boundary ids against the vocabulary");
+    bool is_auto = false;
+    check(parse_prefix_cache_pin_gib("auto", is_auto) == 0.0 && is_auto, "T11 pin-gib auto");
+    check(std::abs(parse_prefix_cache_pin_gib("2.5", is_auto) - 2.5) < 1e-9 && !is_auto, "T11 pin-gib 2.5");
+    for (const char* bad : {"", "0", "-1", "nan", "inf", "129", "2g"}) {
+        bool threw = false;
+        try { (void)parse_prefix_cache_pin_gib(bad, is_auto); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, std::string("T11 pin-gib rejects '") + bad + "'");
+    }
+    check(prefix_pin_budget_bytes(16.0, true, 0) == (uint64_t(4) << 30), "T11 auto: 16 GiB -> 4 GiB");
+    check(prefix_pin_budget_bytes(64.0, true, 0) == (uint64_t(8) << 30), "T11 auto: 64 GiB -> min(16, 8) = 8 GiB");
+    check(prefix_pin_budget_bytes(16.0, false, 2.0) == (uint64_t(2) << 30), "T11 pin-gib 2 of 16");
+    bool threw = false;
+    try { (void)prefix_pin_budget_bytes(4.0, false, 5.0); } catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "T11 pin-gib > ram-gib refused");
+    check(parse_prefix_pin_int("64", 64, 65536, "x") == 64, "T11 int parse");
+    for (const char* bad : {"", "63", "65537", "1e3", "64 ", " 64", "x"}) {
+        bool t = false;
+        try { (void)parse_prefix_pin_int(bad, 64, 65536, "x"); } catch (const std::invalid_argument&) { t = true; }
+        check(t, std::string("T11 int rejects '") + bad + "'");
+    }
+    // --context bounds (min-tokens, max-suffix, snap-window): -1 = omitted (CLI and env), as serve.cpp's options()
+    auto bounds = [](int context, int mt, int ms, int sw, int& omt, int& oms, int& osw) {
+        omt = mt; oms = ms; osw = sw;
+        try { resolve_prefix_pin_context_bounds(context, omt, oms, osw); } catch (const std::invalid_argument&) { return false; }
+        return true;
+    };
+    {
+        int mt = 0, ms = 0, sw = 0;
+        check(bounds(4096, -1, -1, -1, mt, ms, sw) && mt == 2048 && ms == 4096 && sw == 4096,
+              "T11 --context 4096 --prefix-cache-auto-pin 1: the defaults clamp (2048, 4096, 4096), no refusal");
+        check(bounds(2048, -1, -1, -1, mt, ms, sw) && mt == 2048 && ms == 2048 && sw == 2048,
+              "T11 --context 2048 --prefix-cache-auto-pin 1: the defaults clamp (2048, 2048, 2048)");
+        check(bounds(1024, -1, -1, -1, mt, ms, sw) && mt == 1024 && ms == 1024 && sw == 1024,
+              "T11 --context 1024: min-tokens clamps to the context too");
+        check(bounds(128, -1, -1, -1, mt, ms, sw) && mt == 256 && ms == 128 && sw == 128,
+              "T11 --context 128: min-tokens stays 256 (no pin possible), no refusal");
+        check(bounds(262144, -1, -1, -1, mt, ms, sw) && mt == 2048 && ms == 4096 && sw == 8192,
+              "T11 --context 262144: the unclamped defaults (2048, 4096, 8192)");
+        check(bounds(4096, 512, 0, 4096, mt, ms, sw) && mt == 512 && ms == 0 && sw == 4096,
+              "T11 explicit values <= context are kept");
+        check(!bounds(4096, -1, -1, 5000, mt, ms, sw), "T11 --context 4096 --prefix-cache-pin-snap-window 5000 refused");
+        check(!bounds(4096, -1, 4097, -1, mt, ms, sw), "T11 --context 4096 --prefix-cache-pin-max-suffix 4097 refused");
+        check(!bounds(2048, 4096, -1, -1, mt, ms, sw), "T11 --context 2048 --prefix-cache-pin-min-tokens 4096 refused");
+    }
+    PrefixClearScope sc = PrefixClearScope::All;
+    check(parse_prefix_clear_scope("pins", sc) && sc == PrefixClearScope::Pins && parse_prefix_clear_scope("turns", sc) &&
+          sc == PrefixClearScope::Turns && parse_prefix_clear_scope("all", sc) && sc == PrefixClearScope::All &&
+          !parse_prefix_clear_scope("ALL", sc) && !parse_prefix_clear_scope("", sc), "T11 PCACHE CLEAR scopes");
+    // env precedence for the new names (SEIDAN_ > SPARSION_ > STRATA_GLM_)
+    set_env_var("STRATA_GLM_PREFIX_CACHE_AUTO_PIN", "0");
+    set_env_var("SPARSION_PREFIX_CACHE_AUTO_PIN", "");
+    set_env_var("SEIDAN_PREFIX_CACHE_AUTO_PIN", "1");
+    check(std::string(sparsion::getenv_prefixed("STRATA_GLM_PREFIX_CACHE_AUTO_PIN")) == "1", "T11 SEIDAN_PREFIX_CACHE_AUTO_PIN wins");
+    set_env_var("SEIDAN_PREFIX_CACHE_AUTO_PIN", "");
+    set_env_var("STRATA_GLM_PREFIX_CACHE_AUTO_PIN", "");
+    // the startup line (before READY)
+    serve::PrefixCacheStartup st;
+    check(serve::prefix_cache_startup_line(st).empty(), "T11 startup line: nothing with auto-pin 0 and report 0");
+    st.report = true;
+    st.budget_bytes = uint64_t(16) << 30;
+    check(serve::prefix_cache_startup_line(st) == "INFO prefix_cache_pin=0 prefix_cache_budget_mib=16384 prefix_cache_evict=lru prefix_cache_report=1",
+          "T11 startup line: report 1 & auto-pin 0");
+    st.auto_pin = true;
+    st.pin_budget_bytes = uint64_t(4) << 30;
+    st.pin_max = 4; st.pin_min_tokens = 2048; st.pin_first = 1; st.pin_align = 64;
+    check(serve::prefix_cache_startup_line(st) ==
+              "INFO prefix_cache_pin=1 prefix_cache_budget_mib=16384 prefix_cache_pin_budget_mib=4096 prefix_cache_pin_max=4 "
+              "prefix_cache_pin_min_tokens=2048 prefix_cache_pin_first=1 prefix_cache_pin_align=64 prefix_cache_evict=lru prefix_cache_report=1",
+          "T11 startup line: auto-pin 1");
+}
+
+// ---- T8 -------------------------------------------------------------------------------------------------------------
+static PrefixImage blob_img(size_t bytes) {
+    PrefixImage img;
+    img.put("blob", "f32", {int64_t(bytes / 4)}, false);
+    return img;
+}
+static uint64_t entry_size(const PrefixCache& c, std::vector<int32_t> ids, size_t blob) {
+    ids.shrink_to_fit();
+    std::vector<float> lg(16, 0.0f);
+    lg.shrink_to_fit();
+    auto img = blob_img(blob);
+    img.arrays.shrink_to_fit();
+    for (auto& a : img.arrays) { a.data.shrink_to_fit(); a.shape.shrink_to_fit(); }
+    img.meta.shrink_to_fit();
+    std::vector<uint64_t> bh;
+    if (c.config().block_hash) { prefix_block_chain(ids.data(), ids.size(), bh); bh.shrink_to_fit(); }
+    return prefix_cache_entry_bytes(ids, {}, lg, img, &bh);
+}
+static PrefixCachePutResult add_pin(PrefixCache& c, const std::vector<int32_t>& ids, size_t blob, PrefixPinOrigin o, uint64_t now) {
+    auto rv = c.reserve(entry_size(c, ids, blob), PrefixEntryClass::Pinned, o, now);
+    if (rv.status != PrefixCachePutStatus::Stored) {
+        PrefixCachePutResult r;
+        r.status = rv.status;
+        return r;
+    }
+    return c.commit(rv, ids, {}, std::vector<float>(16, 0.0f), blob_img(blob), PrefixPrecision::Exact, now);
+}
+static PrefixCachePutResult add_turn(PrefixCache& c, const std::vector<int32_t>& ids, size_t blob) {
+    return c.put(ids, {}, std::vector<float>(16, 0.0f), blob_img(blob), PrefixPrecision::Exact);
+}
+static bool inv(const PrefixCache& c, const std::string& what) {
+    std::string why;
+    const bool ok = c.check_invariants(&why);
+    check(ok, what + " (invariants: " + why + ")");
+    return ok;
+}
+
+static void test_t8_cache_classes() {
+    const size_t MiB = size_t(1) << 20;
+    auto base = [&](uint64_t T, uint64_t P, size_t M) {
+        auto c = test_cache_cfg(T, P, M);
+        c.reserve_margin_min = 0;                 // scaled-down sizes: the margin is expected / 64 only
+        c.block_hash = false;
+        return c;
+    };
+    {   // I3: a turn save never evicts a pin; soft split (turns borrow the unused P, pins take it back)
+        PrefixCache c(base(16 * MiB, 4 * MiB, 2));
+        check(add_pin(c, mk_ids(100, 1), MiB, PrefixPinOrigin::Lcp, 1).status == PrefixCachePutStatus::Stored &&
+              add_pin(c, mk_ids(100, 2), MiB, PrefixPinOrigin::Lcp, 1).status == PrefixCachePutStatus::Stored, "T8 two pins stored");
+        for (uint32_t i = 0; i < 10; ++i) add_turn(c, mk_ids(100, 10 + i), 3 * MiB);
+        check(c.pins() == 2 && c.stats().used_pin >= 2 * MiB, "T8 I3: ten 3 MiB turns never evicted the pins");
+        inv(c, "T8 I1-I4 after turns");
+        PrefixCache b(base(16 * MiB, 4 * MiB, 2));
+        for (uint32_t i = 0; i < 5; ++i) add_turn(b, mk_ids(100, 30 + i), 3 * MiB);
+        check(b.slots() == 5 && b.stats().used_turn > 13 * MiB, "T8 soft split: turns borrow the unused pin budget");
+        const auto before = b.slots();
+        check(add_pin(b, mk_ids(100, 40), 2 * MiB, PrefixPinOrigin::Lcp, 1).status == PrefixCachePutStatus::Stored &&
+              b.slots() < before + 1 && b.pins() == 1, "T8 soft split: a pin takes the budget back by evicting turns");
+        inv(b, "T8 I1-I4 after the pin reclaimed");
+    }
+    {   // SkippedNoRoom (B2-3): T = 4, P = 2, used_pin = 1.5, a 3.33 turn - put and reserve evict nothing
+        PrefixCache c(base(4 * MiB, 2 * MiB, 2));
+        check(add_pin(c, mk_ids(50, 1), size_t(1.5 * double(MiB)), PrefixPinOrigin::Lcp, 1).status == PrefixCachePutStatus::Stored,
+              "T8 1.5 MiB pin");
+        add_turn(c, mk_ids(50, 2), 600 * 1024);
+        add_turn(c, mk_ids(50, 3), 600 * 1024);
+        const size_t slots0 = c.slots();
+        const auto st0 = c.stats();
+        const auto pr = add_turn(c, mk_ids(50, 4), size_t(3.33 * double(MiB)));
+        check(pr.status == PrefixCachePutStatus::SkippedNoRoom && pr.evicted.empty() && c.slots() == slots0,
+              "T8 put: 3.33 MiB turn -> SkippedNoRoom, no turn removed");
+        auto rv = c.reserve(uint64_t(3.33 * double(MiB)), PrefixEntryClass::Turn, PrefixPinOrigin::None, 2);
+        check(rv.status == PrefixCachePutStatus::SkippedNoRoom && rv.evicted.empty() && c.slots() == slots0 &&
+              c.stats().no_room == st0.no_room + 2, "T8 reserve: 3.33 MiB turn -> SkippedNoRoom, nothing evicted");
+        inv(c, "T8 I1-I4 after no_room");
+    }
+    {   // the score recurrence, hot / cold, grace, First never demotes a cold pin with hits, fixation bound
+        auto cfg = base(64 * MiB, 8 * MiB, 2);
+        cfg.half_life = 4;
+        cfg.probation = 1000;
+        PrefixCache c(cfg);
+        const auto p1 = add_pin(c, mk_ids(100, 1), MiB, PrefixPinOrigin::Lcp, 10);
+        const auto p2 = add_pin(c, mk_ids(200, 2), MiB, PrefixPinOrigin::Lcp, 10);
+        check(c.pins() == 2, "T8 two pins (M = 2)");
+        auto req = mk_ids(300, 1);
+        std::copy(c.find_by_id(p1.id)->ids.begin(), c.find_by_id(p1.id)->ids.end(), req.begin());
+        check(c.note_restored(p1.id, req, 10) == 1, "T8 pin hit counted");
+        const PrefixCacheEntry* e1 = c.find_by_id(p1.id);
+        check(std::abs(c.decayed_score(*e1, 10) - 1.0) < 1e-12 && std::abs(c.decayed_score(*e1, 14) - 0.5) < 1e-12,
+              "T8 decay: 1 at the hit, 0.5 one half-life later");
+        c.note_restored(p1.id, req, 14);
+        check(std::abs(c.decayed_score(*e1, 14) - 1.5) < 1e-12 && std::abs(c.decayed_score(*e1, 18) - 0.75) < 1e-12,
+              "T8 decayed_hits <- decay + 1 (1.5, then 0.75)");
+        auto req2 = mk_ids(300, 2);
+        std::copy(c.find_by_id(p2.id)->ids.begin(), c.find_by_id(p2.id)->ids.end(), req2.begin());
+        c.note_restored(p2.id, req2, 14);
+        // both hot at 15: a new candidate (Lcp) cannot get in
+        check(!c.can_admit_pin(MiB, PrefixPinOrigin::Lcp, 15).ok && c.hot(*e1, 15), "T8 hot pins are not demoted (pin_full)");
+        // p2 (1 hit at 14) is cold once 1 * 0.5^(dt/4) < 0.5: dt > 4
+        const auto a18 = c.can_admit_pin(MiB, PrefixPinOrigin::Lcp, 18);
+        check(!a18.ok, "T8 p2 still hot exactly one half-life after its hit (0.5)");
+        const auto a19 = c.can_admit_pin(MiB, PrefixPinOrigin::Lcp, 19);
+        check(a19.ok && a19.victims.size() == 1 && a19.victims[0] == p2.id, "T8 no fixation: p2 cold after H requests -> victim (V1)");
+        const auto f19 = c.can_admit_pin(MiB, PrefixPinOrigin::First, 19);
+        check(!f19.ok && std::string(f19.reason) == "pin_full", "T8 a First candidate never demotes a pin with hits (V1)");
+        check(c.pins() == 2 && c.stats().pin_demotions == 0, "T8 can_admit_pin changed nothing");
+        // admit at 19: p2 demoted to Turn (not evicted)
+        const auto p3 = add_pin(c, mk_ids(150, 3), MiB, PrefixPinOrigin::Lcp, 19);
+        check(p3.status == PrefixCachePutStatus::Stored && c.find_by_id(p2.id) && c.find_by_id(p2.id)->cls == PrefixEntryClass::Turn &&
+              c.stats().pin_demotions == 1 && c.pins() == 2, "T8 the victim is demoted to Turn, the new pin stored");
+        inv(c, "T8 I1-I4 after a demotion");
+        // grace: p3 (no hit, created at 19) is not a victim at 20, is at 21 (V0) - even for a First candidate
+        const auto g20 = c.can_admit_pin(MiB, PrefixPinOrigin::First, 20);
+        check(!g20.ok, "T8 grace: a pin younger than 2 requests is not a victim");
+        const auto g21 = c.can_admit_pin(MiB, PrefixPinOrigin::First, 21);
+        check(g21.ok && g21.victims.size() == 1 && g21.victims[0] == p3.id, "T8 V0 past grace is a victim, also for First");
+        // no thrash: a stream of one-off candidates cannot push out the hot p1
+        for (uint64_t now = 21; now < 40; ++now) {
+            c.note_restored(p1.id, req, now);
+            add_pin(c, mk_ids(120, uint32_t(100 + now)), MiB, PrefixPinOrigin::Lcp, now);
+            if (c.find_by_id(p1.id)->cls != PrefixEntryClass::Pinned) break;
+        }
+        check(c.find_by_id(p1.id)->cls == PrefixEntryClass::Pinned, "T8 no thrash: one-off candidates never demote the hot pin");
+        inv(c, "T8 I1-I4 after the candidate stream");
+    }
+    {   // probation, promotion by distinct suffixes, the no-repromote window, AlreadyPresent promotion
+        auto cfg = base(64 * MiB, 8 * MiB, 4);
+        cfg.probation = 8;
+        PrefixCache c(cfg);
+        const auto pp = add_pin(c, mk_ids(100, 1), MiB, PrefixPinOrigin::First, 5);
+        check(c.tick_request(12).empty() && c.pins() == 1, "T8 probation: kept before 8 requests");
+        const auto dem = c.tick_request(13);
+        check(dem.size() == 1 && dem[0] == pp.id && c.pins() == 0 && c.find_by_id(pp.id)->cls == PrefixEntryClass::Turn,
+              "T8 probation: no hit in 8 requests -> demoted to Turn");
+        check(!c.promote_to_pin(pp.id, PrefixPinOrigin::Promoted, 20) && c.promote_to_pin(pp.id, PrefixPinOrigin::Promoted, 21),
+              "T8 E11: no re-promotion inside the probation window");
+        const auto t1 = add_turn(c, mk_ids(100, 2), MiB);
+        auto r1 = c.find_by_id(t1.id)->ids;
+        check(c.note_restored(t1.id, r1, 30) == 0 && c.find_by_id(t1.id)->hits == 0, "T8 a same-length hit (re-send) is not counted");
+        auto rx = cat(r1, mk_ids(80, 50));
+        auto ry = cat(r1, mk_ids(80, 51));
+        check(c.note_restored(t1.id, rx, 30) == 0 && c.find_by_id(t1.id)->hits == 1, "T8 distinct suffix 1");
+        check(c.note_restored(t1.id, rx, 31) == 0 && c.find_by_id(t1.id)->hits == 1, "T8 the same suffix again is not counted");
+        check(c.note_restored(t1.id, ry, 32) == 2 && c.find_by_id(t1.id)->cls == PrefixEntryClass::Pinned &&
+              c.find_by_id(t1.id)->origin == PrefixPinOrigin::Promoted, "T8 distinct suffix 2 -> promoted (Promoted)");
+        check(c.hot(*c.find_by_id(t1.id), 32) && c.find_by_id(t1.id)->decayed_hits >= 1.0, "T8 R2-N4: a promoted turn starts hot");
+        // AlreadyPresent with a pin reservation promotes the existing Turn entry
+        const auto t2 = add_turn(c, mk_ids(100, 3), MiB);
+        const auto pa = add_pin(c, mk_ids(100, 3), MiB, PrefixPinOrigin::Lcp, 40);
+        check(pa.status == PrefixCachePutStatus::AlreadyPresent && pa.id == t2.id &&
+              c.find_by_id(t2.id)->cls == PrefixEntryClass::Pinned, "T8 AlreadyPresent: the equivalent Turn entry becomes the pin");
+        inv(c, "T8 I1-I4 after promotions");
+    }
+    {   // reserve / commit / cancel: per-class accounting, overrun settle, second reservation, export failure
+        PrefixCache c(base(16 * MiB, 4 * MiB, 2));
+        auto rv = c.reserve(MiB, PrefixEntryClass::Pinned, PrefixPinOrigin::Lcp, 1);
+        check(rv.status == PrefixCachePutStatus::Stored && c.stats().reserved_pin == rv.bytes && rv.bytes == MiB + MiB / 64,
+              "T8 reserve: reserved_pin = expected + expected / 64");
+        bool threw = false;
+        try { (void)c.reserve(MiB, PrefixEntryClass::Turn, PrefixPinOrigin::None, 1); } catch (const std::logic_error&) { threw = true; }
+        check(threw, "T8 a second outstanding reservation is a logic error");
+        inv(c, "T8 I1-I4 with a reservation outstanding");
+        c.cancel(rv);
+        check(c.stats().reserved_pin == 0 && !c.reservation_outstanding() && c.stats().reserve_wasted == 1, "T8 cancel releases it");
+        // overrun: reserve 1 MiB, commit 2.5 MiB (P = 4): settled inside P
+        auto ro = c.reserve(MiB, PrefixEntryClass::Pinned, PrefixPinOrigin::Lcp, 2);
+        auto co = c.commit(ro, mk_ids(100, 9), {}, std::vector<float>(16, 0.0f), blob_img(size_t(2.5 * double(MiB))),
+                           PrefixPrecision::Exact, 2);
+        check(co.status == PrefixCachePutStatus::Stored && co.overrun_bytes > 0 && c.stats().reserve_overrun == 1,
+              "T8 commit: actual > reserved is settled (stored, overrun counted)");
+        inv(c, "T8 I1-I4 after the overrun settle");
+        // overrun that no demotion can cover: 1 more MiB reserved, 3 MiB actual with 2.5 used and a hot pin -> pin_full
+        auto req = mk_ids(200, 9);
+        c.note_restored(co.id, req, 2);
+        auto rf = c.reserve(MiB / 2, PrefixEntryClass::Pinned, PrefixPinOrigin::Lcp, 3);
+        check(rf.status == PrefixCachePutStatus::Stored, "T8 a small pin reserved");
+        auto cf = c.commit(rf, mk_ids(100, 10), {}, std::vector<float>(16, 0.0f), blob_img(3 * MiB), PrefixPrecision::Exact, 3);
+        check(cf.status == PrefixCachePutStatus::SkippedPinFull && !c.reservation_outstanding() && c.pins() == 1,
+              "T8 commit: an overrun that cannot fit P -> SkippedPinFull, reservation released");
+        inv(c, "T8 I1-I4 after SkippedPinFull");
+        // turn reservation: evicts first, commit overrun beyond the room -> SkippedNoRoom
+        for (uint32_t i = 0; i < 4; ++i) add_turn(c, mk_ids(80, 60 + i), 3 * MiB);
+        auto rt = c.reserve(3 * MiB, PrefixEntryClass::Turn, PrefixPinOrigin::None, 4);
+        check(rt.status == PrefixCachePutStatus::Stored && !rt.evicted.empty(), "T8 a turn reservation evicts LRU turns first");
+        inv(c, "T8 I1-I4 with a turn reservation");
+        auto ct = c.commit(rt, mk_ids(80, 70), {}, std::vector<float>(16, 0.0f), blob_img(15 * MiB), PrefixPrecision::Exact, 4);
+        check(ct.status == PrefixCachePutStatus::SkippedNoRoom, "T8 commit: a turn overrun beyond T - used_pin -> SkippedNoRoom");
+        inv(c, "T8 I1-I4 after a turn overrun");
+        auto bad = c.commit(rt, mk_ids(80, 71), {}, std::vector<float>(16, 0.0f), blob_img(MiB), PrefixPrecision::Exact, 4);
+        check(bad.status == PrefixCachePutStatus::Invalid, "T8 a consumed reservation cannot be committed twice");
+    }
+    {   // clear(scope), side-effect-free queries, block-hash byte accounting
+        auto cfg = base(64 * MiB, 8 * MiB, 4);
+        cfg.block_hash = true;
+        PrefixCache c(cfg);
+        const auto ids = mk_ids(1000, 1);
+        const auto t = add_turn(c, ids, MiB);
+        check(c.used_bytes() == entry_size(c, ids, MiB) && !c.find_by_id(t.id)->block_hash.empty(),
+              "T8 N3: the block hash chain is counted in the entry bytes");
+        add_pin(c, mk_ids(500, 2), MiB, PrefixPinOrigin::Lcp, 1);
+        const auto s0 = c.stats();
+        const uint64_t lu = c.find_by_id(t.id)->last_use_seq;
+        (void)c.longest_pinned_prefix(cat(mk_ids(500, 2), mk_ids(10, 3)), {});
+        (void)c.can_admit_pin(MiB, PrefixPinOrigin::Lcp, 2);
+        (void)c.find_equivalent(ids);
+        const auto s1 = c.stats();
+        check(s0.hits == s1.hits && s0.misses == s1.misses && s0.pins == s1.pins && s0.used_bytes == s1.used_bytes &&
+              c.find_by_id(t.id)->last_use_seq == lu, "T8 queries change no statistics and no LRU order");
+        check(c.longest_pinned_prefix(cat(mk_ids(500, 2), mk_ids(10, 3)), {}) == 500 &&
+              c.longest_pinned_prefix(cat(mk_ids(400, 2), mk_ids(110, 3)), {}) == 0, "T8 longest_pinned_prefix");
+        // block hash prefilter: best_match still exact
+        auto m = c.best_match(cat(ids, mk_ids(5, 9)), {}, true);
+        check(m.hit && m.matched_len == 1000, "T8 best_match with block hashes");
+        auto ids2 = ids;
+        ids2[700] = (ids2[700] + 1) % 13;
+        check(!c.best_match(cat(ids2, mk_ids(5, 9)), {}, true).hit, "T8 best_match: a mid-entry divergence misses");
+        add_turn(c, mk_ids(300, 5), MiB);
+        c.clear(PrefixClearScope::Pins);
+        check(c.pins() == 0 && c.slots() == 2 && c.stats().used_pin == 0, "T8 clear(pins) deletes the pins only");
+        add_pin(c, mk_ids(500, 2), MiB, PrefixPinOrigin::Lcp, 3);
+        c.clear(PrefixClearScope::Turns);
+        check(c.pins() == 1 && c.slots() == 1 && c.stats().used_turn == 0, "T8 clear(turns) deletes the turns only");
+        c.clear(PrefixClearScope::All);
+        check(c.slots() == 0 && c.used_bytes() == 0, "T8 clear(all)");
+        inv(c, "T8 I1-I4 after clears");
+    }
+    {   // E10: an Approx pin upgraded to Exact in place
+        PrefixCache c(base(64 * MiB, 8 * MiB, 4));
+        auto ids = mk_ids(100, 1);
+        auto rv = c.reserve(MiB, PrefixEntryClass::Pinned, PrefixPinOrigin::Lcp, 1);
+        const auto pin = c.commit(rv, ids, {}, std::vector<float>(16, 0.0f), blob_img(MiB), PrefixPrecision::FastPrefillApprox, 1);
+        const auto up = c.put(ids, {}, std::vector<float>(16, 0.0f), blob_img(MiB), PrefixPrecision::Exact);
+        check(up.status == PrefixCachePutStatus::UpgradedExact && up.id == pin.id &&
+              c.find_by_id(pin.id)->cls == PrefixEntryClass::Pinned && c.find_by_id(pin.id)->precision == PrefixPrecision::Exact,
+              "T8 E10: the pin stays Pinned and becomes Exact");
+        inv(c, "T8 I1-I4 after E10");
+    }
+    {   // lineage eviction: an ancestor with two generations of descendants goes before the LRU entry
+        auto cfg = base(10 * MiB, 0, 4);
+        cfg.lineage_evict = true;
+        PrefixCache c(cfg);
+        const auto a = mk_ids(100, 1);
+        const auto d = add_turn(c, mk_ids(100, 9), 2 * MiB);
+        const auto ta = add_turn(c, a, 2 * MiB);
+        add_turn(c, cat(a, mk_ids(50, 2)), 2 * MiB);
+        add_turn(c, cat(cat(a, mk_ids(50, 2)), mk_ids(50, 3)), 2 * MiB);
+        const auto pe = add_turn(c, mk_ids(100, 8), 2 * MiB);
+        check(pe.evicted.size() == 1 && pe.evicted[0].id == ta.id && c.find_by_id(d.id) != nullptr,
+              "T8 lineage: the ancestor goes first, the unrelated LRU entry stays");
+        inv(c, "T8 I1-I4 lineage");
+    }
+    {   // P == 0: PrefixCache(PrefixCacheConfig) == PrefixCache(T) (Phase 1) for the same operations
+        PrefixCache a(uint64_t(3) * MiB);
+        PrefixCacheConfig cfg;
+        cfg.budget_bytes = uint64_t(3) * MiB;
+        PrefixCache b(cfg);
+        bool same = true;
+        for (uint32_t i = 0; i < 30; ++i) {
+            auto ids = mk_ids(50 + (i % 7) * 10, i % 9);
+            const size_t blob = (i % 5 + 1) * 300 * 1024;
+            const auto ra = add_turn(a, ids, blob);
+            const auto rb = add_turn(b, ids, blob);
+            same = same && ra.status == rb.status && ra.id == rb.id && ra.evicted.size() == rb.evicted.size();
+            const auto ma = a.best_match(cat(ids, {1}), {}, true);
+            const auto mb = b.best_match(cat(ids, {1}), {}, true);
+            same = same && ma.hit == mb.hit && ma.id == mb.id;
+        }
+        same = same && a.stats().used_bytes == b.stats().used_bytes && a.slots() == b.slots() && a.stats().hits == b.stats().hits &&
+               b.stats().no_room == 0 && b.pins() == 0;
+        check(same, "T8/T12 P == 0: the config constructor behaves exactly as PrefixCache(T)");
+        check(b.reserve(MiB, PrefixEntryClass::Pinned, PrefixPinOrigin::Lcp, 1).status == PrefixCachePutStatus::Disabled &&
+              !b.can_admit_pin(1, PrefixPinOrigin::Lcp, 1).ok && !b.promote_to_pin(1, PrefixPinOrigin::Lcp, 1),
+              "T8 P == 0: no pin can exist");
+    }
+}
+
+// ---- T9 -------------------------------------------------------------------------------------------------------------
+static void test_t9_sequence_split() {
+    const auto S = sys_block(1024, 1);
+    const Request A = text_req(cat(S, user_turn(300, 11)));
+    const Request B = text_req(cat(S, user_turn(280, 12)));
+    const Request C = text_req(cat(S, user_turn(200, 13)));
+    for (int mode = 0; mode < 2; ++mode) {      // 0: forward passes, 1: the prompt step
+        const std::string tag = mode ? " (prompt step)" : " (forward)";
+        Rig rig(test_cache_cfg());
+        rig.q.text_prompt_callback = mode == 1;
+        PinEnv pe(rig, test_planner_cfg());
+        auto ra = rig.run(A);
+        check(!ra.prefix_pin_saved && std::string(ra.prefix_pin_reason) == "no_lcp", "T9 conversation A: no pin" + tag);
+        std::vector<int32_t> ob;
+        auto rb = rig.run(B, &ob);
+        check(rb.prefix_pin_saved && rb.prefix_pin_len == 1024 && rb.prefix_pin_route == 1 && std::string(rb.prefix_pin_reason) == "lcp",
+              "T9 conversation B: pin at 1024 on the current path" + tag);
+        check(ob == oracle_tokens(B), "T9 conversation B: tokens equal the oracle" + tag);
+        check(rig.cache.pins() == 1 && rb.prefix_cache_saved, "T9 B: one pin and the prompt-end turn" + tag);
+        const int c0 = rig.e.prefill_tokens_computed;
+        std::vector<int32_t> oc;
+        auto rc = rig.run(C, &oc);
+        check(rc.prefix_cache_used && rc.prefix_cache_kind == 2 && rc.reused == 1024 && rc.prefix_cache_reused == 1024,
+              "T9 conversation C: restores the pin (kind pin)" + tag);
+        check(rig.e.prefill_tokens_computed - c0 - decode_fed(rc) == int(C.ids.size() - 1024),
+              "T9 conversation C: prefills only its suffix" + tag);
+        check(oc == oracle_tokens(C), "T9 conversation C: tokens equal the oracle" + tag);
+        check(rig.cache.stats().pin_hits == 1 && std::string(rc.prefix_pin_reason) == "no_gain", "T9 C: pin hit counted, no new pin" + tag);
+        check(reuse_def_ok(ra) && reuse_def_ok(rb) && reuse_def_ok(rc), "T9 prefix_cache_reused definition" + tag);
+        check(pe.observed == 3, "T9 observe once per request" + tag);
+        bool mono = true;                       // PP monotone of N per request
+        for (size_t i = 1; i < rig.pp.size(); ++i)
+            if (rig.pp[i].second == rig.pp[i - 1].second && rig.pp[i].first < rig.pp[i - 1].first) mono = false;
+        check(mono, "T9 PP lines monotone with the denominator N" + tag);
+        inv(rig.cache, "T9 I1-I4" + tag);
+    }
+    {   // pin_first: the second conversation already hits
+        Rig rig(test_cache_cfg());
+        PinEnv pe(rig, test_planner_cfg(true));
+        auto ra = rig.run(A);
+        check(ra.prefix_pin_saved && ra.prefix_pin_len == 1024 && std::string(ra.prefix_pin_reason) == "first",
+              "T9 pin_first: the first request pins the system block");
+        std::vector<int32_t> ob;
+        auto rb = rig.run(B, &ob);
+        check(rb.prefix_cache_kind == 2 && rb.reused == 1024 && ob == oracle_tokens(B), "T9 pin_first: the second conversation hits");
+    }
+    {   // Phase B short pass (B3-1): a suffix <= short_max takes the decode passes, not the prompt step
+        Rig rig(test_cache_cfg());
+        rig.q.short_max = 16;
+        PinEnv pe(rig, test_planner_cfg());
+        rig.run(A);
+        const Request Bs = text_req(cat(S, user_turn(12, 14)));
+        const int ps0 = rig.e.prompt_steps;
+        std::vector<int32_t> out;
+        auto r = rig.run(Bs, &out);
+        check(r.prefix_pin_saved && rig.e.prompt_steps - ps0 == 1 && out == oracle_tokens(Bs),
+              "T9 B3-1: Phase A on the prompt step, the 12-token Phase B on the short decode passes");
+    }
+    {   // promote_end (B == N): no split, the prompt-end entry becomes the pin
+        Rig rig(test_cache_cfg());
+        PinEnv pe(rig, test_planner_cfg());
+        rig.run(A);
+        std::vector<int32_t> out;
+        auto r = rig.run(text_req(S), &out);
+        check(r.prefix_pin_promoted && !r.prefix_pin_saved && rig.cache.pins() == 1 && out == oracle_tokens(text_req(S)),
+              "T9 B == N: promote_end promotes the prompt-end entry");
+        // The prompt-end snapshot of S ties with the pin (a RAM hit must be strictly longer), so an unrelated
+        // conversation replaces the snapshot / resident state first; the pin then serves C from the RAM cache.
+        auto rd = rig.run(text_req(cat(sys_block(512, 2), user_turn(64, 21))));
+        check(!rd.prefix_cache_used && !rd.prefix_pin_saved && rig.cache.pins() == 1, "T9 B == N: an unrelated conversation in between");
+        auto rc = rig.run(C);
+        check(rc.prefix_cache_used && rc.prefix_cache_kind == 2 && rc.reused == 1024 && reuse_def_ok(rc),
+              "T9 B == N: the promoted pin serves the next conversation");
+    }
+    {   // cancel in Phase A (no pin) / Phase B (the pin stays); observe on every return; never on an exception
+        Rig rig(test_cache_cfg());
+        PinEnv pe(rig, test_planner_cfg());
+        rig.run(A);
+        rig.e.stop_at_prompt_step = rig.e.prompt_steps + 1;   // the Phase A prompt step
+        auto r1 = rig.run(B);
+        check(r1.finish == "cancel" && !r1.prefix_pin_saved && rig.cache.pins() == 0 && pe.observed == 2,
+              "T9 cancel in Phase A: no pin, observe called");
+        rig.e.stop_at_prompt_step = rig.e.prompt_steps + 2;   // the Phase B prompt step
+        auto r2 = rig.run(B);
+        check(r2.finish == "cancel" && r2.prefix_pin_saved && rig.cache.pins() == 1 && pe.observed == 3,
+              "T9 cancel in Phase B: the pin stays, observe called");
+        rig.e.fail_prompt_step = true;
+        bool threw = false;
+        try { rig.run(C); } catch (const std::exception&) { threw = true; }
+        rig.e.fail_prompt_step = false;
+        check(threw && pe.observed == 3, "T9 M6: an ERR request (exception) is not observed");
+        Rig mrig(test_cache_cfg(), true, true, /*with_mtp=*/true);
+        PinEnv mpe(mrig, test_planner_cfg());
+        mrig.run(A);
+        std::vector<int32_t> out;
+        auto rm = mrig.run(B, &out);
+        check(rm.prefix_pin_saved && mpe.observed == 2 && rm.mtp_offered > 0, "T9 M6: the MTP return path is observed");
+    }
+    {   // export failure and bad_alloc in the pin export are not fatal; no reservation left behind
+        Rig rig(test_cache_cfg());
+        PinEnv pe(rig, test_planner_cfg());
+        rig.run(A);
+        rig.e.fail_export = true;
+        std::vector<int32_t> o1;
+        auto r1 = rig.run(B, &o1);
+        rig.e.fail_export = false;
+        check(!r1.prefix_pin_saved && std::string(r1.prefix_pin_reason) == "export_failed" && o1 == oracle_tokens(B) &&
+              !rig.cache.reservation_outstanding(), "T9 export failure: export_failed, tokens unchanged");
+        rig.e.throw_bad_alloc_save = true;
+        std::vector<int32_t> o2;
+        auto r2 = rig.run(C, &o2);
+        rig.e.throw_bad_alloc_save = false;
+        check(!r2.prefix_pin_saved && o2 == oracle_tokens(C) && !rig.cache.reservation_outstanding() && rig.cache.check_invariants(),
+              "T9 bad_alloc in the export: not fatal, reservation released");
+    }
+    {   // N4: the split prompt step adds one digest row, like the unsplit prompt step
+        set_env_var("STRATA_GLM_LOGITS_DIGEST", "1");
+        uint64_t rows_plain = 0, rows_split = 0;
+        {
+            Rig plain(0, true, true);
+            logits_digest().reset();
+            plain.run(B);
+            rows_plain = logits_digest().rows;
+        }
+        {
+            Rig rig(test_cache_cfg());
+            PinEnv pe(rig, test_planner_cfg());
+            rig.run(A);
+            logits_digest().reset();
+            auto r = rig.run(B);
+            rows_split = logits_digest().rows;
+            check(r.prefix_pin_saved, "T9 N4: the split ran");
+        }
+        set_env_var("STRATA_GLM_LOGITS_DIGEST", "");
+        logits_digest().prime();
+        check(rows_plain == rows_split && rows_plain > 0, "T9 N4: the same digest rows with and without the split");
+    }
+}
+
+static void test_t9_fast_routes() {
+    const auto S = sys_block(1024, 1);
+    const Request A = text_req(cat(S, user_turn(300, 11)));
+    const Request B = text_req(cat(S, user_turn(280, 12)));
+    const Request C = text_req(cat(S, user_turn(200, 13)));
+    {   // N >= fp_min: the DLL reads [0, B), export, the current path reads [B, N); one route line per request
+        Rig rig(test_cache_cfg());
+        rig.e.fast_plan_est_s = 0.0001;
+        PinEnv pe(rig, test_planner_cfg());
+        FastEnv fe(rig, test_fast_cfg(512));
+        rig.run(A);
+        check(rig.e.fast_reads == std::vector<int>{int(A.ids.size())}, "T9 fast: conversation A through the DLL over [0, N)");
+        std::vector<int32_t> ob;
+        auto rb = rig.run(B, &ob);
+        check(rb.prefix_pin_saved && rb.prefix_pin_route == 2 && rig.e.fast_reads.back() == 1024 && ob == oracle_tokens(B),
+              "T9 fast: run_prefix reads [0, 1024), export, the suffix on the current path");
+        check(fe.count("INFO fast_prefill_route") == 2 && fe.count("pin_split=1024 total=" + std::to_string(B.ids.size())) == 1,
+              "T9 fast: decide once per request (as auto-pin OFF); the request line ends with pin_split");
+        const PrefixCacheEntry* pin = nullptr;
+        for (uint64_t id = 1; id < 10; ++id) if (const auto* e = rig.cache.find_by_id(id)) if (e->cls == PrefixEntryClass::Pinned) pin = e;
+        check(pin && pin->precision == PrefixPrecision::FastPrefillApprox && pin->ids.size() == 1024, "T9 fast: the pin is FastPrefillApprox");
+        std::vector<int32_t> oc;
+        auto rc = rig.run(C, &oc);
+        check(rc.prefix_cache_kind == 2 && rc.reused == 1024 && oc == oracle_tokens(C), "T9 fast: C hits the pin (continued, current path)");
+        bool mono = true;
+        size_t last = 0, total = 0;
+        for (const auto& p : rig.pp) {
+            if (p.second != total) { total = p.second; last = 0; }
+            if (p.first < last) mono = false;
+            last = p.first;
+        }
+        check(mono, "T9 fast: kPinPrefix PP monotone of N");
+    }
+    {   // B < fp_min <= N: no split (the DLL over [0, N)), never the current path instead
+        Rig rig(test_cache_cfg());
+        rig.e.fast_plan_est_s = 0.0001;
+        PinEnv pe(rig, test_planner_cfg());
+        FastEnv fe(rig, test_fast_cfg(1100));
+        rig.run(A);
+        auto rb = rig.run(B);
+        check(!rb.prefix_pin_saved && std::string(rb.prefix_pin_reason) == "fast_short_prefix" &&
+              rig.e.fast_reads.back() == int(B.ids.size()), "T9 fast: B < fp_min -> no split, the whole prompt through the DLL");
+    }
+    {   // N - B > pin_max_suffix: no split
+        Rig rig(test_cache_cfg());
+        rig.e.fast_plan_est_s = 0.0001;
+        PinEnv pe(rig, test_planner_cfg());
+        FastEnv fe(rig, test_fast_cfg(512));
+        rig.q.pin_max_suffix = 100;
+        rig.run(A);
+        auto rb = rig.run(B);
+        check(!rb.prefix_pin_saved && std::string(rb.prefix_pin_reason) == "suffix_long" && rig.e.fast_reads.back() == int(B.ids.size()),
+              "T9 fast: N - B > pin_max_suffix -> no split");
+    }
+    {   // run_prefix 5 (no plan for B): the ordinary call in the same request, decide not called again
+        Rig rig(test_cache_cfg());
+        rig.e.fast_plan_est_s = 0.0001;
+        rig.e.plan_refuse_n = 1024;
+        PinEnv pe(rig, test_planner_cfg());
+        FastEnv fe(rig, test_fast_cfg(512));
+        rig.run(A);
+        const size_t lines0 = fe.lines.size();
+        std::vector<int32_t> ob;
+        auto rb = rig.run(B, &ob);
+        check(!rb.prefix_pin_saved && std::string(rb.prefix_pin_reason) == "fast_unplanned" &&
+              rig.e.fast_reads.back() == int(B.ids.size()) && ob == oracle_tokens(B), "T9 fast: run_prefix 5 -> the ordinary fast_prompt");
+        int route_lines = 0;
+        for (size_t i = lines0; i < fe.lines.size(); ++i) if (has(fe.lines[i], "INFO fast_prefill_route")) ++route_lines;
+        check(route_lines == 1, "T9 fast: one route line after 5");
+    }
+    for (const char* mode : {"refused", "failed"}) {   // how 3 (N5) with a reused prefix: refused -> split from it
+        Rig rig(test_cache_cfg());
+        rig.e.fast_plan_est_s = 0.0001;
+        PinEnv pe(rig, test_planner_cfg());
+        auto fc = test_fast_cfg(512);
+        fc.restart = true;
+        fc.restart_keep = true;
+        FastEnv fe(rig, fc);
+        rig.run(A);
+        rig.run(text_req(std::vector<int32_t>(S.begin(), S.begin() + 200)));   // a 200-token turn entry (own history later)
+        // An unrelated conversation replaces the 200-token prompt-end snapshot (it would tie with the RAM entry and win),
+        // so B reuses the 200-token Turn entry from the RAM cache (kind 1).
+        rig.run(text_req(cat(sys_block(512, 2), user_turn(64, 21))));
+        rig.e.fast_mode = mode;
+        std::vector<int32_t> ob;
+        auto rb = rig.run(B, &ob);
+        rig.e.fast_mode = "fast";
+        const bool refused = std::string(mode) == "refused";
+        check(rig.e.fast_reads.back() == 1024, std::string("T9 how 3 ") + mode + ": run_prefix was called for B = 1024");
+        if (refused)
+            check(rb.prefix_cache_used && rb.prefix_cache_kind == 1 && rb.reused == 200 && rb.prefix_pin_saved && rb.prefix_pin_route == 1,
+                  "T9 how 3 refused (4): the reuse kept, split [200, 1024) -> export -> [1024, N)");
+        else
+            check(!rb.prefix_cache_used && rb.prefix_cache_kind == 0 && rb.prefix_cache_reused == 0 && rb.reused == 0 &&
+                  rb.prefix_pin_saved && rb.prefix_pin_route == 1,
+                  "T9 how 3 failed (1): B3-3 drop (kind 0, reused 0), split from 0");
+        check(ob == oracle_tokens(B) && reuse_def_ok(rb), std::string("T9 how 3 ") + mode + ": tokens equal the oracle");
+    }
+    {   // R2 restart (how 2) after a pin hit: drop_ram_reuse, the pin stays and is not re-created
+        Rig rig(test_cache_cfg());
+        rig.e.fast_plan_est_s = 0.0001;
+        PinEnv pe(rig, test_planner_cfg());
+        auto fc = test_fast_cfg(512);
+        fc.restart = true;
+        FastEnv fe(rig, fc);
+        rig.run(A);
+        rig.run(B);
+        const auto saves = rig.cache.stats().pin_saves;
+        const Request Clong = text_req(cat(S, user_turn(3000, 15)));
+        std::vector<int32_t> oc;
+        auto rc = rig.run(Clong, &oc);
+        check(!rc.prefix_cache_used && rc.prefix_cache_kind == 0 && rc.prefix_cache_reused == 0 &&
+              rc.prompt_reuse_reason == "fast_restart" && rig.cache.pins() == 1 && rig.cache.stats().pin_saves == saves &&
+              oc == oracle_tokens(Clong), "T9 E25: R2 restart after a pin hit drops the reuse fields, keeps the pin");
+    }
+}
+
+// ---- T10 ------------------------------------------------------------------------------------------------------------
+static void test_t10_vision() {
+    const auto S = sys_block(1024, 1);
+    const Request A = text_req(cat(S, user_turn(300, 11)));
+    auto img_after = [&](uint32_t salt, int at, const std::string& key, int count = 8) {
+        auto ids = cat(cat(S, mk_ids(size_t(at) - 1024, salt)), std::vector<int32_t>(size_t(count), kImgTok));
+        ids = cat(ids, user_turn(40, salt + 1));
+        return make_img_req(ids, key, {{at, count, int(salt)}}, 3);
+    };
+    {   // an image request (first image at 1100) pins the text at 1024; another image request hits it (scoped)
+        Rig rig(test_cache_cfg());
+        PinEnv pe(rig, test_planner_cfg());
+        rig.run(A);
+        const Request I1 = img_after(21, 1100, "t10_i1");
+        std::vector<int32_t> o1;
+        auto r1 = rig.run(I1, &o1);
+        check(r1.prefix_pin_saved && r1.prefix_pin_len == 1024 && r1.prefix_pin_route == 1 && o1 == oracle_tokens(I1),
+              "T10 image request: text pin at 1024 (Phase A text, Phase B images from 1024)");
+        const Request I2 = img_after(31, 1200, "t10_i2");
+        std::vector<int32_t> o2;
+        auto r2 = rig.run(I2, &o2);
+        check(r2.prefix_cache_kind == 2 && r2.reused == 1024 && o2 == oracle_tokens(I2), "T10 a later image request hits the text pin");
+    }
+    {   // an image before the LCP: clamp
+        Rig rig(test_cache_cfg());
+        PinEnv pe(rig, test_planner_cfg());
+        rig.run(A);
+        auto ids = cat(std::vector<int32_t>(S.begin(), S.begin() + 700), std::vector<int32_t>(8, kImgTok));
+        ids = cat(ids, std::vector<int32_t>(S.begin() + 708, S.end()));
+        ids = cat(ids, user_turn(50, 3));
+        const Request Ic = make_img_req(ids, "t10_clamp", {{700, 8, 5}}, 3);
+        std::vector<int32_t> o;
+        auto r = rig.run(Ic, &o);
+        check(r.prefix_pin_saved && r.prefix_pin_len == 640 && o == oracle_tokens(Ic), "T10 image at 700: pin clamped to 640");
+    }
+    {   // X1: --image-prefix-reuse 0, and unreadable rows: no pin
+        Rig rig(test_cache_cfg(), /*ipr=*/false, true);
+        PinEnv pe(rig, test_planner_cfg());
+        rig.run(A);
+        const Request I1 = img_after(21, 1100, "t10_x1");
+        std::vector<int32_t> o;
+        auto r = rig.run(I1, &o);
+        check(!r.prefix_pin_saved && std::string(r.prefix_pin_reason) == "image_no_reuse" && o == oracle_tokens(I1),
+              "T10 X1: image-prefix-reuse 0 -> image_no_reuse");
+        Rig rig2(test_cache_cfg());
+        PinEnv pe2(rig2, test_planner_cfg());
+        rig2.run(A);
+        rig2.spans_throw = true;
+        auto r2 = rig2.run(img_after(22, 1100, "t10_x2"));
+        rig2.spans_throw = false;
+        check(!r2.prefix_pin_saved && std::string(r2.prefix_pin_reason) == "image_no_reuse", "T10 X1: unreadable rows -> image_no_reuse");
+    }
+    {   // Option A with split_eff = B (B < split): one decide, the DLL reads [0, B) only, then prompt_step(req, B)
+        Rig rig(test_cache_cfg());
+        rig.e.fast_plan_est_s = 0.0001;
+        PinEnv pe(rig, test_planner_cfg());
+        auto fc = test_fast_cfg(512);
+        fc.vision_prefix = true;
+        FastEnv fe(rig, fc, /*vision_prefix=*/true);
+        rig.run(A);
+        rig.e.fast_reads.clear();
+        const Request I1 = img_after(21, 1100, "t10_oa1");
+        std::vector<int32_t> o;
+        auto r = rig.run(I1, &o);
+        check(r.prefix_pin_saved && r.prefix_pin_route == 3 && rig.e.fast_reads == std::vector<int>{1024} && o == oracle_tokens(I1),
+              "T10 Option A split_eff = B: the DLL reads [0, 1024) once, export, prompt_step from 1024");
+        check(fe.count("pin_split=1") == 2, "T10 Option A split_eff: both INFO lines end with pin_split=1");
+    }
+    {   // Option A with B == split: the ordinary Option A call plus the export
+        Rig rig(test_cache_cfg());
+        rig.e.fast_plan_est_s = 0.0001;
+        PinEnv pe(rig, test_planner_cfg());
+        auto fc = test_fast_cfg(512);
+        fc.vision_prefix = true;
+        FastEnv fe(rig, fc, true);
+        rig.run(A);
+        rig.e.fast_reads.clear();
+        const Request I1 = img_after(21, 1024, "t10_oa2");
+        std::vector<int32_t> o;
+        auto r = rig.run(I1, &o);
+        check(r.prefix_pin_saved && r.prefix_pin_route == 3 && rig.e.fast_reads == std::vector<int>{1024} &&
+              fe.count("pin_split=1") == 0 && o == oracle_tokens(I1), "T10 Option A B == split: split's call, then the export");
+    }
+    {   // Option A with B < split but the text [B, split) too long: the ordinary split, no pin (vision_prefix_route)
+        Rig rig(test_cache_cfg());
+        rig.e.fast_plan_est_s = 0.0001;
+        PinEnv pe(rig, test_planner_cfg());
+        auto fc = test_fast_cfg(512);
+        fc.vision_prefix = true;
+        FastEnv fe(rig, fc, true);
+        rig.q.pin_max_suffix = 10;
+        rig.run(A);
+        rig.e.fast_reads.clear();
+        const Request I1 = img_after(21, 1100, "t10_oa3");
+        std::vector<int32_t> o;
+        auto r = rig.run(I1, &o);
+        check(!r.prefix_pin_saved && std::string(r.prefix_pin_reason) == "vision_prefix_route" &&
+              rig.e.fast_reads == std::vector<int>{1100} && o == oracle_tokens(I1),
+              "T10 Option A without the conditions: [0, split) once, no pin, no double read");
+    }
+    for (int b1 : {0, 1, 4}) {                    // Option B1: imported -> no pin; failed -> split from 0; refused -> Option A
+        Rig rig(test_cache_cfg());
+        PinEnv pe(rig, test_planner_cfg());
+        int b1_calls = 0;
+        rig.q.fast_vision_full_decide = [](const Request&, size_t) { return 1; };
+        rig.q.fast_vision_full_prompt = [&rig, &b1_calls, b1](const Request& req, std::vector<float>& lg, FakeStats& st,
+                                                               std::string& err, const std::atomic<bool>& stop,
+                                                               const std::function<void(size_t, size_t)>&) {
+            ++b1_calls;
+            if (b1 == 4) return 4;
+            rig.e.reset();
+            if (b1 == 1) return 1;
+            return rig.e.prompt_step(req, 0, lg, &st, err, stop) ? 0 : 1;
+        };
+        rig.run(A);
+        const Request I1 = img_after(21, 1100, "t10_b1_" + std::to_string(b1));
+        std::vector<int32_t> o;
+        auto r = rig.run(I1, &o);
+        if (b1 == 0)
+            check(!r.prefix_pin_saved && std::string(r.prefix_pin_reason) == "vision_full_route" && o == oracle_tokens(I1),
+                  "T10 B1 imported: no pin (vision_full_route)");
+        else
+            check(r.prefix_pin_saved && r.prefix_pin_route == 1 && o == oracle_tokens(I1),
+                  std::string("T10 B1 ") + (b1 == 1 ? "failed: the current split from 0" : "refused: the current split"));
+        check(b1_calls == 1, "T10 B1 called once");
+    }
+}
+
+// ---- T12 ------------------------------------------------------------------------------------------------------------
+static void test_t12_off_unchanged() {
+    // The Phase 1 scenarios through PrefixCache(PrefixCacheConfig{P = 0}) give the same Result fields and logs.
+    auto normalize = [](std::string s) {          // wall-clock values -> <t>
+        for (const char* key : {"ms=", "_ms=", "_us="}) {
+            size_t pos = 0;
+            while ((pos = s.find(key, pos)) != std::string::npos) {
+                pos += std::strlen(key);
+                size_t end = pos;
+                while (end < s.size() && (std::isdigit(static_cast<unsigned char>(s[end])) || s[end] == '.')) ++end;
+                s.replace(pos, end - pos, "<t>");
+            }
+        }
+        return s;
+    };
+    auto fields = [](const Result& r) {
+        char buf[512];
+        std::snprintf(buf, sizeof buf, "%d %zu %s %d %d %llu %s %s %zu %zu %d %d %d %d %s", r.generated, r.reused, r.finish.c_str(),
+                      int(r.prefix_cache_used), int(r.prefix_cache_saved), (unsigned long long) r.prefix_cache_entry_id,
+                      r.prompt_reuse_reason.c_str(), r.prompt_snapshot_error.c_str(), r.image_spans, r.image_reused_spans,
+                      int(r.prompt_snapshot_used), int(r.prompt_snapshot_saved), int(r.prefix_pin_saved), int(r.prefix_pin_route),
+                      r.prefix_pin_reason);
+        return std::string(buf);
+    };
+    const auto base = make_text_ids(64004, 7);
+    std::vector<Request> reqs;
+    for (size_t n : {20000, 63631, 64004}) reqs.push_back(text_req(std::vector<int32_t>(base.begin(), base.begin() + std::ptrdiff_t(n))));
+    Request r74 = reqs[2];
+    r74.ids[63631] = (r74.ids[63631] + 5) % 16;
+    if (r74.ids[63631] == kImgTok) r74.ids[63631] = 2;
+    reqs.push_back(r74);
+    reqs.push_back(make_img_req(cat(std::vector<int32_t>(base.begin(), base.begin() + 31135), std::vector<int32_t>(16, kImgTok)),
+                                "t12_img", {{31135, 16, 3}}, 3));
+    Rig a(uint64_t(64) << 20, true, true);
+    PrefixCacheConfig cfg;
+    cfg.budget_bytes = uint64_t(64) << 20;
+    Rig b(cfg, true, true);
+    bool same = true;
+    for (const auto& r : reqs) {
+        std::vector<int32_t> oa, ob;
+        const auto ra = a.run(r, &oa);
+        const auto rb = b.run(r, &ob);
+        same = same && oa == ob && fields(ra) == fields(rb);
+    }
+    same = same && a.logs.size() == b.logs.size();
+    for (size_t i = 0; same && i < a.logs.size(); ++i) same = normalize(a.logs[i]) == normalize(b.logs[i]);
+    check(same, "T12 auto-pin OFF: Result fields and logs equal Phase 1 (times normalized)");
+    // DONE keys (report 1): the request values and the cache counters, decimal integers and enum words
+    Result r;
+    r.prefix_cache_used = true;
+    r.reused = 1024;
+    r.prefix_cache_reused = 1024;
+    r.prefix_cache_kind = 2;
+    r.prefix_pin_reason = "lcp";
+    r.prefix_pin_route = 2;
+    r.prefix_pin_len = 1024;
+    r.prefix_pin_saved = true;
+    r.prefix_pin_save_ms = 1.5;
+    PrefixCacheStats st;
+    st.slots = 3;
+    st.pins = 1;
+    const std::string keys = serve::prefix_cache_done_keys(r, st);
+    check(has(keys, " prefix_cache_kind=pin prefix_cache_reused=1024 ") && has(keys, " prefix_pin_save_us=1500 ") &&
+              has(keys, " prefix_pin_reason=lcp prefix_pin_route=text_fast prefix_cache_slots=3 prefix_cache_pins=1 ") &&
+              keys.front() == ' ' && !has(keys, "\n"), "T12 DONE keys format");
+    Result off;
+    check(has(serve::prefix_cache_done_keys(off, PrefixCacheStats{}), " prefix_cache_kind=none prefix_cache_reused=0 ") &&
+              has(serve::prefix_cache_done_keys(off, PrefixCacheStats{}), " prefix_pin_reason=off prefix_pin_route=none "),
+          "T12 report 1 & auto-pin 0: pin keys 0 / off");
+    PrefixCacheStats cs;
+    cs.slots = 2;
+    cs.pins = 0;
+    cs.used_bytes = uint64_t(3) << 20;
+    check(serve::prefix_cache_cleared_line(PrefixClearScope::Pins, cs) ==
+              "INFO prefix_cache_cleared scope=pins slots=2 pins=0 used_mib=3 pin_used_mib=0", "T12 PCACHE CLEAR answer line");
+}
+
+// ---- T13 ------------------------------------------------------------------------------------------------------------
+static void test_t13_stress() {
+    std::mt19937 rng(20261128);
+    auto cfg = test_cache_cfg(uint64_t(48) << 10 << 10, uint64_t(12) << 20, 3);
+    Rig rig(cfg);
+    rig.e.fast_plan_est_s = 0.0001;
+    rig.e.payload_bytes_per_tok = 1024;          // entries of about 1 MiB per 1K tokens: eviction pressure in 48 MiB
+    auto pc = test_planner_cfg(true);
+    PinEnv pe(rig, pc);
+    auto fc = test_fast_cfg(1500);
+    fc.restart = true;
+    fc.restart_keep = true;
+    FastEnv fe(rig, fc);
+    const std::vector<int32_t> systems[3] = {sys_block(1024, 1), sys_block(1300, 2), sys_block(2112, 3)};
+    std::vector<std::vector<int32_t>> conv(10);
+    int ok_runs = 0, mismatches = 0, inv_fail = 0, def_fail = 0, cancels = 0, clears = 0, pin_hits = 0;
+    for (int i = 0; i < 2000; ++i) {
+        const int c = int(rng() % 10);
+        auto& h = conv[size_t(c)];
+        if (h.empty() || rng() % 13 == 0) h = systems[c % 3];
+        else if (rng() % 9 == 0 && h.size() > systems[c % 3].size() + 64) h.resize(h.size() - 1 - rng() % 64);   // rollback
+        h = cat(h, user_turn(20 + rng() % 400, uint32_t(i * 7 + c)));
+        if (h.size() > 9000) h = cat(systems[c % 3], user_turn(50, uint32_t(i)));
+        Request q = text_req(h, int(1 + rng() % 3));
+        const bool image = rng() % 11 == 0;
+        if (image) {
+            auto ids = cat(h, std::vector<int32_t>(6, kImgTok));
+            ids = cat(ids, user_turn(20, uint32_t(i)));
+            q = make_img_req(ids, "t13_" + std::to_string(i), {{int(h.size()), 6, i}}, 2);
+        }
+        const unsigned roll = rng() % 20;
+        rig.e.fast_mode = roll == 0 ? "refused" : roll == 1 ? "failed" : "fast";
+        const bool cancel = rng() % 25 == 0;
+        if (cancel) rig.e.stop_at_prompt_step = rig.e.prompt_steps + 1 + int(rng() % 2);
+        if (rng() % 150 == 0) {                   // PCACHE CLEAR between requests
+            const PrefixClearScope sc = PrefixClearScope(rng() % 3);
+            rig.cache.clear(sc);
+            if (sc == PrefixClearScope::All) pe.planner.clear();
+            ++clears;
+        }
+        std::vector<int32_t> out;
+        Result r;
+        try {
+            r = rig.run(q, &out);
+        } catch (const std::exception& e) {
+            check(false, std::string("T13 request threw: ") + e.what());
+            break;
+        }
+        rig.e.stop_at_prompt_step = 0;
+        rig.e.fast_mode = "fast";
+        if (r.finish == "cancel") ++cancels;
+        else {
+            ++ok_runs;
+            if (out != oracle_tokens(q)) ++mismatches;
+        }
+        if (!rig.cache.check_invariants() || rig.cache.reservation_outstanding()) ++inv_fail;
+        if (!reuse_def_ok(r)) ++def_fail;
+        if (r.prefix_cache_kind == 2) ++pin_hits;
+        if (!cancel) h.insert(h.end(), out.begin(), out.end());   // the answer becomes history (as a client would)
+    }
+    char msg[256];
+    std::snprintf(msg, sizeof msg, "T13 2000 requests: ok=%d cancels=%d clears=%d pin_hits=%d mismatches=%d inv_fail=%d def_fail=%d",
+                  ok_runs, cancels, clears, pin_hits, mismatches, inv_fail, def_fail);
+    std::printf("%s\n", msg);
+    check(mismatches == 0 && inv_fail == 0 && def_fail == 0 && ok_runs > 1500 && pin_hits > 20, msg);
+}
+
 int main() {
     try {
         test_cli_env_and_default_off();
@@ -883,6 +2190,14 @@ int main() {
         test_lru_switching_budget_and_oversized();
         test_precision_provenance_and_fast_prefill_interaction();
         test_safe_fallback_and_invariants();
+        test_t7_planner();                         // GLMNEXT-32 Phase 2
+        test_t11_cli_values();
+        test_t8_cache_classes();
+        test_t9_sequence_split();
+        test_t9_fast_routes();
+        test_t10_vision();
+        test_t12_off_unchanged();
+        test_t13_stress();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION after %d checks: %s\n", g_checks, e.what());
         return 1;

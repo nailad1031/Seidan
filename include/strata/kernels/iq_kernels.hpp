@@ -6,6 +6,8 @@
 // means in llama.cpp.  Activations are q8_1 (32 values, fp16 scale and fp16 sum), the llama.cpp CUDA contract.
 #pragma once
 
+#include "strata/kernels/native_mmvq.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -56,12 +58,32 @@ void native_expert_iq2_prefill_hq(const NativeExpertLayout& L, const unsigned lo
     const int32_t* start, const int32_t* ng, const int32_t* tok, const int32_t* dst,
     int groups, int entries, const void* xq, void* scratch, void* stream);
 
+/// Pure host dispatch predicates for grouped MoE native INT8 Tensor Core admission.
+inline bool native_expert_grouped_tc_pair(int gu_type, int d_type) noexcept {
+    return ((gu_type == 21 || gu_type == 22) && (d_type == 21 || d_type == 23)) ||
+           (gu_type == 16 && (d_type == 18 || d_type == 23));
+}
+
+inline bool native_expert_grouped_use_tensor_core(int gu_type, int d_type, int64_t cap_entries,
+                                                  bool tc_available) noexcept {
+    return cap_entries > 8 && native_expert_grouped_tc_pair(gu_type, d_type) && tc_available;
+}
+
+/// Per-device probe for iq_kernels.cu's grouped INT8 Tensor Core image.
+NativeInt8TcProbe native_grouped_tensor_core_probe(int device = -1);
+
 /// Grouped experts in the native format: group g's blob at device address grp_ptr[g]; its entries
 /// [grp_start[g], grp_start[g+1]) read token ent_tok[e]'s q8_1 activation (n_embd/32 blocks per token in x_q8_1)
 /// and write row ent_dst[e] of `out` (n_embd floats).  Counts are read on the device.
 /// sm_120: IQ2_S/IQ3_S gate/up and IQ3_S/IQ4_XS down groups with >=16 entries
 /// use integer MMA (GLM53FLASH-87: also IQ2_XXS gate/up with IQ3_XXS or IQ4_XS down, the Q2 file).
-/// Smaller groups and cap_entries<=8 retain the original MMVQ.
+/// Smaller groups, cap_entries<=8, or non-sm_120 devices retain the original MMVQ.
+void native_expert_grouped_dispatch(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                                    const int32_t* grp_start, const int32_t* n_groups,
+                                    const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
+                                    int64_t cap_entries, const void* x_q8_1, void* scratch, float* out,
+                                    void* stream, bool allow_tensor_core);
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream);

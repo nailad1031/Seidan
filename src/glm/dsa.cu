@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
+#include <cassert>
 #include <limits>
 #include <cstdio>
 #include <cstdlib>
@@ -1370,6 +1371,151 @@ __global__ void __launch_bounds__(128) dsa_attn_partial_q_kernel(DsaCache c, con
     part[2 + tid * 4 + 3] = acc3;
 }
 
+/// Multi-head (H in {1, 2, 4}) quantized (Q in {kQ8, kQ4}) DSA partial attention: one 128-thread block covers H
+/// consecutive heads of one token, loading and dequantizing each latent row once into registers and sharing it across
+/// the H heads.  Grid: dim3(kMlaHeads / H, kAttnChunks, T).  Static shared memory matches dsa_attn_partial_v2_kernel
+/// (10,816 B at H=4, 0 extra staging smem).  Every per-head float operation, operand and accumulation order matches
+/// dsa_attn_partial_q_kernel<Q> bitwise (scale preload via warp __shfl_sync preserves IEEE F32 bits; cells[i] >= 0 is
+/// warp-uniform; Phase 2 uses the same runtime-nw unroll-1 reductions; Phase 3 uses __fmaf_rn in ascending cell order).
+/// Precondition: DsaCache::latent is at least 4-byte aligned for Q8 and 2-byte aligned for Q4 (cudaMalloc is 256 B).
+template <int H, int Q>
+__global__ void __launch_bounds__(128, H == 4 ? 8 : 12) dsa_attn_partial_v2_q_kernel(DsaCache c,
+                                                                                     const float* __restrict__ q_abs,
+                                                                                     const int32_t* __restrict__ sel,
+                                                                                     const int32_t* __restrict__ n_sel,
+                                                                                     float scale,
+                                                                                     float* __restrict__ work) {
+    static_assert(H == 1 || H == 2 || H == 4, "dsa_attn_partial_v2_q_kernel: 1, 2 or 4 heads per block");
+    static_assert(Q == kvq::kQ8 || Q == kvq::kQ4, "dsa_attn_partial_v2_q_kernel: Q8 or Q4 only");
+    constexpr int64_t RB = kvq::row_bytes(Q);
+    constexpr int SO = kvq::scale_offset(Q);
+    constexpr size_t kHeadStride = (size_t) kAttnChunks * kPartial;     // part[] of head h0 + j is part + j * this
+    __shared__ float q[H][kLatent];
+    __shared__ float lg[H][kAttnChunk];
+    __shared__ int cells[kAttnChunk];
+    __shared__ float red[H][4];
+    const int hg = blockIdx.x, ch = blockIdx.y, t = blockIdx.z, tid = threadIdx.x;
+    const int h0 = hg * H;
+    const int ns = n_sel[t];
+    const int c0 = ch * kAttnChunk;
+    float* part = work + (((size_t) t * kMlaHeads + h0) * kAttnChunks + ch) * kPartial;
+    if (c0 >= ns) {                                   // an empty chunk: the combine reads part[0] only
+        if (tid < H) { part[tid * kHeadStride] = -CUDART_INF_F; part[tid * kHeadStride + 1] = 0.0f; }
+        return;
+    }
+    for (int e = tid; e < H * kLatent; e += blockDim.x)
+        q[e / kLatent][e % kLatent] = f16_round(q_abs[((size_t) t * kMlaHeads + h0) * kLatent + e]);
+    const int n = min(kAttnChunk, ns - c0);
+    const int32_t* sl = sel + (size_t) t * kSelCap + c0;
+    for (int i = tid; i < kAttnChunk; i += blockDim.x) cells[i] = i < n ? sl[i] : -1;
+    __syncthreads();
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(c.latent);
+    const int warp = tid >> 5, lane = tid & 31;
+    for (int i = warp; i < kAttnChunk; i += 4) {
+        if (cells[i] >= 0) {                          // warp-uniform: all 32 lanes inspect the same cells[i]
+            const uint8_t* row = base + (int64_t) cells[i] * RB;
+            const uint16_t* sc = reinterpret_cast<const uint16_t*>(row + SO);
+            const float d_lane = lane < kvq::kGroups ? h2f(sc[lane]) : 0.0f;
+            float dot[H];
+#pragma unroll
+            for (int j = 0; j < H; ++j) dot[j] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < kvq::kGroups; ++k) {
+                const int d = lane + 32 * k;
+                const float dk = __shfl_sync(0xFFFFFFFFu, d_lane, k);
+                float x;
+                if constexpr (Q == kvq::kQ8) {
+                    x = kvq::q8_value((int8_t) row[d], dk);
+                } else {
+                    const uint8_t b = row[d >> 1];
+                    x = kvq::q4_value((d & 1) ? (b >> 4) : (b & 15), dk);
+                }
+#pragma unroll
+                for (int j = 0; j < H; ++j) dot[j] += q[j][d] * x;
+            }
+#pragma unroll
+            for (int j = 0; j < H; ++j) {
+                const float s = warp_sum(dot[j]) * scale;
+                if (lane == 0) lg[j][i] = s;
+            }
+        } else if (lane < H) {
+            lg[lane][i] = -CUDART_INF_F;
+        }
+    }
+    __syncthreads();
+    // every head's max and sum: matches block_max / block_sum of dsa_attn_partial_q_kernel bitwise
+    const int nw = (int) (blockDim.x >> 5);
+    float m[H], p[H];
+#pragma unroll
+    for (int j = 0; j < H; ++j) {
+        const float v = warp_max(lg[j][tid]);
+        if (lane == 0) red[j][warp] = v;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < H; ++j) {
+        m[j] = -CUDART_INF_F;
+#pragma unroll 1
+        for (int w = 0; w < nw; ++w) m[j] = fmaxf(m[j], red[j][w]);
+        p[j] = cells[tid] >= 0 ? expf(lg[j][tid] - m[j]) : 0.0f;
+        if (tid == 0) part[j * kHeadStride] = m[j];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < H; ++j) {
+        lg[j][tid] = p[j];
+        const float v = warp_sum(p[j]);
+        if (lane == 0) red[j][warp] = v;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < H; ++j) {
+        float l = 0.0f;
+#pragma unroll 1
+        for (int w = 0; w < nw; ++w) l += red[j][w];
+        if (tid == 0) part[j * kHeadStride + 1] = l;
+    }
+    // thread tid accumulates features 4 * tid .. 4 * tid + 3 (all in group tid / 8) for all H heads
+    float acc[H][4];
+#pragma unroll
+    for (int j = 0; j < H; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+    const int g = tid >> 3;
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* row = base + (int64_t) cells[i] * RB;
+        const float dg = h2f(*reinterpret_cast<const uint16_t*>(row + SO + 2 * g));
+        float x0, x1, x2, x3;
+        if constexpr (Q == kvq::kQ8) {
+            const uint32_t w = *reinterpret_cast<const uint32_t*>(row + tid * 4);
+            x0 = kvq::q8_value((int8_t) (w & 0xFFu), dg);
+            x1 = kvq::q8_value((int8_t) ((w >> 8) & 0xFFu), dg);
+            x2 = kvq::q8_value((int8_t) ((w >> 16) & 0xFFu), dg);
+            x3 = kvq::q8_value((int8_t) (w >> 24), dg);
+        } else {
+            const uint32_t w = *reinterpret_cast<const uint16_t*>(row + tid * 2);
+            x0 = kvq::q4_value((int) (w & 15u), dg);
+            x1 = kvq::q4_value((int) ((w >> 4) & 15u), dg);
+            x2 = kvq::q4_value((int) ((w >> 8) & 15u), dg);
+            x3 = kvq::q4_value((int) ((w >> 12) & 15u), dg);
+        }
+#pragma unroll
+        for (int j = 0; j < H; ++j) {
+            const float pi = lg[j][i];
+            acc[j][0] = __fmaf_rn(pi, x0, acc[j][0]);
+            acc[j][1] = __fmaf_rn(pi, x1, acc[j][1]);
+            acc[j][2] = __fmaf_rn(pi, x2, acc[j][2]);
+            acc[j][3] = __fmaf_rn(pi, x3, acc[j][3]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < H; ++j) {
+        float* pj = part + j * kHeadStride;
+        pj[2 + tid * 4] = acc[j][0];
+        pj[2 + tid * 4 + 1] = acc[j][1];
+        pj[2 + tid * 4 + 2] = acc[j][2];
+        pj[2 + tid * 4 + 3] = acc[j][3];
+    }
+}
+
 __global__ void __launch_bounds__(128) dsa_attn_combine_kernel(const float* __restrict__ work, float* __restrict__ o_lat) {
     const int h = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
     const float* part = work + ((size_t) t * kMlaHeads + h) * kAttnChunks * kPartial;
@@ -1632,9 +1778,41 @@ bool dsa_attention_v2_heads_ok(int heads_per_block) {
     return heads_per_block == 1 || heads_per_block == 2 || heads_per_block == 4;
 }
 
+template <int Q>
+static void dsa_attention_v2_quant_launch(DsaCache c, const float* q_abs, const int32_t* sel, const int32_t* n_sel,
+                                          float* o_lat, int T, float scale, float* work, int heads_per_block,
+                                          void* stream) {
+    if (heads_per_block == 1)
+        dsa_attn_partial_v2_q_kernel<1, Q><<<dim3(kMlaHeads / 1, kAttnChunks, T), 128, 0, S(stream)>>>(
+            c, q_abs, sel, n_sel, scale, work);
+    else if (heads_per_block == 2)
+        dsa_attn_partial_v2_q_kernel<2, Q><<<dim3(kMlaHeads / 2, kAttnChunks, T), 128, 0, S(stream)>>>(
+            c, q_abs, sel, n_sel, scale, work);
+    else
+        dsa_attn_partial_v2_q_kernel<4, Q><<<dim3(kMlaHeads / 4, kAttnChunks, T), 128, 0, S(stream)>>>(
+            c, q_abs, sel, n_sel, scale, work);
+    dsa_attn_combine_kernel<<<dim3(kMlaHeads, T), 128, 0, S(stream)>>>(work, o_lat);
+}
+
+static bool dsa_attention_v2_quant(DsaCache c, const float* q_abs, const int32_t* sel, const int32_t* n_sel,
+                                   float* o_lat, int T, float scale, float* work, int heads_per_block, void* stream) {
+    if (c.latent_quant != kvq::kQ8 && c.latent_quant != kvq::kQ4) return false;
+    // Alignment (Q8: 4 B, Q4: 2 B) is a DsaCache precondition (cudaMalloc is 256 B aligned); the 1-head
+    // dsa_attn_partial_q_kernel performs the same load widths, so falling back on misaligned input is not safe.
+    assert((((uintptr_t) c.latent) & (c.latent_quant == kvq::kQ8 ? 3u : 1u)) == 0);
+    if (!dsa_attention_v2_heads_ok(heads_per_block))
+        return dsa_attention_quant(c, q_abs, sel, n_sel, o_lat, T, scale, work, stream);
+    if (c.latent_quant == kvq::kQ8)
+        dsa_attention_v2_quant_launch<kvq::kQ8>(c, q_abs, sel, n_sel, o_lat, T, scale, work, heads_per_block, stream);
+    else
+        dsa_attention_v2_quant_launch<kvq::kQ4>(c, q_abs, sel, n_sel, o_lat, T, scale, work, heads_per_block, stream);
+    return true;
+}
+
 void dsa_attention_v2(DsaCache c, const float* q_abs, const int32_t* sel, const int32_t* n_sel, float* o_lat, int T,
                       float scale, float* work, int heads_per_block, void* stream) {
-    if (c.latent_quant && dsa_attention_quant(c, q_abs, sel, n_sel, o_lat, T, scale, work, stream)) return;
+    if (c.latent_quant && dsa_attention_v2_quant(c, q_abs, sel, n_sel, o_lat, T, scale, work, heads_per_block, stream))
+        return;
     // the 8-byte loads: a cell's row is 1024 bytes and a thread's offset 8 * tid, so only the base's alignment matters
     if (((uintptr_t) c.latent & 7u) != 0 || !dsa_attention_v2_heads_ok(heads_per_block)) {
         dsa_attention(c, q_abs, sel, n_sel, o_lat, T, scale, work, stream);

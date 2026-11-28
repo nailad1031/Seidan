@@ -1,5 +1,6 @@
 // GGML MMQ (MIT), using the same pinned checkout/context host as A2.
 #include "strata/glm/prefill_expert_mmq.hpp"
+#include "strata/glm/prefill_dense_mmq.hpp"
 #include "common.cuh"
 #include "mmq.cuh"
 #include <algorithm>
@@ -63,7 +64,7 @@ bool PrefillExpertMmq::supports(const kernels::NativeExpertLayout& l) noexcept {
 }
 PrefillExpertMmq::PrefillExpertMmq() {
     int d=0;ck(cudaGetDevice(&d));cudaDeviceProp p{};ck(cudaGetDeviceProperties(&p,d));
-    if(p.major!=12||p.minor!=0)throw std::runtime_error("expert MMQ requires sm_120");
+    if(!PrefillDenseMmq::supports_cc(p.major,p.minor))throw std::runtime_error("expert MMQ requires sm_120");
     ctx_=new ggml_backend_cuda_context(d);
 }
 PrefillExpertMmq::~PrefillExpertMmq(){delete static_cast<ggml_backend_cuda_context*>(ctx_);}

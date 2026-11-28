@@ -12,6 +12,7 @@ from datetime import datetime
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -63,7 +64,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "cache_gib": 12.5,
     "max_batch": 0,
     "kv_cache_quant": "fp16",
-    "prefix_cache_ram_gib": 16,
+    "prefix_cache_ram_gib": 16.0,
+    "prefix_cache_auto_pin": False,     # GLMNEXT-32 Phase 2: shared-prefix auto-pin (opt-in until the GPU checks)
     "v100_experts": "auto",
     "fast_prefill": "auto",
     "vision_enabled": "auto",
@@ -419,6 +421,52 @@ def resolve_engine_exe() -> Path:
     return ROOT / "build" / "seidan-serve.exe"
 
 
+def _parse_auto_pin(value: Any) -> bool | None:
+    """prefix_cache_auto_pin: True / False (also "1"/"0", "true"/"false", "on"/"off"); anything else is unspecified."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("1", "true", "yes", "on"):
+            return True
+        if v in ("0", "false", "no", "off"):
+            return False
+    return None
+
+
+def resolve_prefix_cache(settings: dict[str, Any]) -> tuple[list[str], str]:
+    """GLMNEXT-32: the engine's prefix cache arguments and the menu note.
+    - prefix_cache_ram_gib: a float (16.5 stays 16.5), passed as f"{x:g}" (16 -> "16"); negative / non-finite -> 0.
+    - prefix_cache_auto_pin unspecified: exactly the arguments of before (ram > 0: --prefix-cache-ram-gib; 0: none).
+    - true with ram > 0: --prefix-cache-auto-pin 1.  true with ram <= 0: no auto-pin; --prefix-cache-ram-gib 0
+      --prefix-cache-auto-pin 0 explicitly, so an inherited SEIDAN_* environment cannot turn either on.
+    - false: as unspecified plus --prefix-cache-auto-pin 0 (an inherited SEIDAN_PREFIX_CACHE_AUTO_PIN=1 is stopped)."""
+    raw = settings.get("prefix_cache_ram_gib", 16)
+    try:
+        gib = 0.0 if isinstance(raw, bool) else float(raw)   # JSON true is not 1 GiB
+    except (TypeError, ValueError):
+        gib = 0.0
+    if not math.isfinite(gib) or gib < 0:
+        gib = 0.0
+    auto_pin = _parse_auto_pin(settings.get("prefix_cache_auto_pin"))
+    args: list[str] = []
+    if auto_pin is True and gib <= 0:
+        return ["--prefix-cache-ram-gib", "0", "--prefix-cache-auto-pin", "0"], "OFF (auto-pin OFF: prefix_cache_ram_gib=0)"
+    if gib > 0:
+        args += ["--prefix-cache-ram-gib", f"{gib:g}"]
+    if auto_pin is True:
+        args += ["--prefix-cache-auto-pin", "1"]
+    elif auto_pin is False:
+        args += ["--prefix-cache-auto-pin", "0"]
+    if gib <= 0:
+        note = "OFF"
+    else:
+        note = f"RAM {gib:g} GiB" + (" | auto-pin ON" if auto_pin else " | auto-pin OFF")
+    return args, note
+
+
 def build_runtime_config(settings: dict[str, Any], gpus: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any], dict[str, str]]:
     if gpus is None:
         gpus = detect_gpus()
@@ -447,7 +495,7 @@ def build_runtime_config(settings: dict[str, Any], gpus: list[dict[str, Any]] | 
     kv_cache_quant = str(settings.get("kv_cache_quant", "fp16")).strip().lower()
     if kv_cache_quant not in ("fp16", "q8", "q4"):
         kv_cache_quant = "fp16"
-    prefix_cache_ram_gib = int(settings.get("prefix_cache_ram_gib", 16))
+    prefix_cache_args, prefix_cache_note = resolve_prefix_cache(settings)   # GLMNEXT-32 (float GiB, auto-pin)
     primary_gpu = select_primary_gpu(gpus)
     # 16GB/24GB GPUs benefit strongly from --max-batch 256 (frees ~2.8 GiB scratch for FastPF & expert cache).
     default_max_batch = 256 if (primary_gpu is not None and primary_gpu.get("vram_mib", 32768) < 28000) else 2048
@@ -486,8 +534,7 @@ def build_runtime_config(settings: dict[str, Any], gpus: list[dict[str, Any]] | 
         "--image-mtp", "1",
         "--image-prefix-reuse", "1",
     ]
-    if prefix_cache_ram_gib > 0:
-        args += ["--prefix-cache-ram-gib", str(prefix_cache_ram_gib)]
+    args += prefix_cache_args
     # Always pass --kv-cache-quant explicitly (including fp16) so inherited SEIDAN_KV_CACHE_QUANT cannot override it.
     args += ["--kv-cache-quant", kv_cache_quant]
 
@@ -610,6 +657,7 @@ def build_runtime_config(settings: dict[str, Any], gpus: list[dict[str, Any]] | 
         "v100": f"{'ON (' + str(v100_experts) + ')' if v100_experts != 0 else 'OFF (単体GPU)'}",
         "fastpf": fastpf_note,
         "vision": vision_note,
+        "prefix_cache": prefix_cache_note,
     }
     return runtime_cfg, notes
 
@@ -1297,6 +1345,7 @@ def start_server(settings: dict[str, Any], *, mock: bool = False) -> int:
     print(f"  サンプリング  : temp={runtime_cfg['sampling']['temperature']}, top_p={runtime_cfg['sampling']['top_p']}, top_k={runtime_cfg['sampling']['top_k']}")
     print(f"  V100 / FastPF : V100={notes['v100']} | FastPF={notes['fastpf']}")
     print(f"  Vision        : {notes['vision']}")
+    print(f"  Prefix Cache  : {notes.get('prefix_cache', '-')}")
     print(f"  API URL       : http://{runtime_cfg['host']}:{runtime_cfg['port']}/v1")
     print(f"  サーバログ    : {server_log_path}")
     print(f"  エンジンログ  : {engine_log_path}")
@@ -1538,6 +1587,7 @@ def interactive_main() -> int:
         print(f"  コンテキスト: {settings['context']} tokens ({settings['context'] // 1024}K) | KV: {kvq} | VRAM Cache: {settings['cache_gib']} GiB")
         print(f"  サンプリング: temperature={settings['temperature']}, top_p={settings['top_p']}, top_k={settings['top_k']}")
         print(f"  実行モード  : V100={notes['v100']} | FastPF={notes['fastpf']} | Vision={notes['vision']}")
+        print(f"  Prefix Cache: {notes.get('prefix_cache', '-')}")
         print(f"  接続先      : http://{settings['host']}:{settings['port']}/v1")
         print("-" * 72)
         print("  [1] API サーバを起動する")

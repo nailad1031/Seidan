@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <numeric>
 #include <new>
@@ -392,6 +393,15 @@ struct Result {
     bool prefix_cache_used = false, prefix_cache_saved = false;
     uint64_t prefix_cache_entry_id = 0;
     double prefix_cache_save_ms = 0, prefix_cache_restore_ms = 0;
+    // GLMNEXT-32 Phase 2 (--prefix-cache-auto-pin 1 / --prefix-cache-report 1 only; zero / "off" otherwise).
+    // prefix_cache_reused = prefix_cache_used ? reused : 0 at every return (kept in step at each fast restart).
+    uint8_t prefix_cache_kind = 0;        // 0 none / 1 turn / 2 pin: the RAM entry finally reused (0 after a fast restart)
+    size_t prefix_cache_reused = 0;
+    size_t prefix_pin_len = 0;            // B exported in this request (0: none)
+    bool prefix_pin_saved = false, prefix_pin_promoted = false;
+    double prefix_pin_save_ms = 0;        // inside prompt_ms
+    const char* prefix_pin_reason = "off";   // closed vocabulary (prefix_pin_planner.hpp / design sec. 4.2)
+    uint8_t prefix_pin_route = 0;         // 0 none / 1 current / 2 text_fast / 3 vision_prefix
     void snap_prompt_x() { prompt_x_hits = x_hits; prompt_x_v100 = x_v100; prompt_x_loads = x_loads; prompt_x_cpu = x_cpu; }
 };
 
@@ -520,6 +530,7 @@ public:
         uint64_t id = 0;
         size_t len = 0;
         bool approximate = false;
+        bool pinned = false;              // GLMNEXT-32 Phase 2: the entry is a Pinned one (prefix_cache_kind 2)
     };
     std::function<PrefixCacheHit(const std::vector<int32_t>&,const std::vector<ImageSpan>&,size_t)> prefix_cache_lookup;
     std::function<bool(uint64_t,std::vector<int32_t>&,std::vector<float>&,std::vector<ImageSpan>&,bool&,std::string&)> prefix_cache_restore;
@@ -558,6 +569,36 @@ public:
     std::function<int(const Request&,std::vector<float>&,Stats&,std::string&,const std::atomic<bool>&,
                       const std::function<void(size_t,size_t)>&)> fast_vision_full_prompt;
     int short_max = 16, short_pass = 3;                  // a prompt suffix of <= short_max tokens: passes of short_pass
+    // GLMNEXT-32 Phase 2 (--prefix-cache-auto-pin 1 only; every hook empty = Phase 1 behaviour, byte for byte).
+    // prefix_pin_plan (host only, no output) proposes a split B once the reuse is known; the prompt is then read as
+    // [reused, B) -> export (prefix_pin_save: contains -> reserve -> export -> commit) -> [B, N), inside whichever of
+    // the four routes runs (Text FastPF, Option B1, Option A, the current path).  promote_end (B == N): no split, the
+    // prompt-end entry is promoted after the Phase 1 save (prefix_pin_promote).  prefix_pin_observe runs once after
+    // every request that does not end in ERR (cancel included) - it must read only scalar fields of the Result (the
+    // Result may already have been moved into the return value).
+    struct PrefixPinDecision {
+        size_t split = 0;                 // B: 0 = no split in this request
+        bool promote_end = false;         // B == N: no split; promote the Phase 1 prompt-end entry
+        uint8_t origin = 0;               // PrefixPinOrigin
+        const char* reason = "off";       // closed vocabulary
+    };
+    using PinObserve = std::function<void(const Request&,const Result&,const std::vector<ImageSpan>&,bool)>;
+    std::function<PrefixPinDecision(const Request&,const std::vector<ImageSpan>&,bool,size_t)> prefix_pin_plan;
+    std::function<bool(const std::vector<int32_t>&,const std::vector<float>&,bool,uint8_t,std::string&)> prefix_pin_save;
+    std::function<bool(const std::vector<int32_t>&,uint8_t)> prefix_pin_promote;
+    PinObserve prefix_pin_observe;
+    // Text FastPF over the prefix [0, B) (bound only with --fast-prefill-dll and auto-pin): 0 imported (the engine at
+    // B) / 1 failed after changes / 2 cancelled / 4 refused, nothing changed (after decide 3) / 5 no plan for B, nothing
+    // changed (Sequence then makes the ordinary fast_prompt call over [0, N), decide is not called again).
+    std::function<int(const Request&,size_t,std::vector<float>&,Stats&,std::string&,const std::atomic<bool>&,
+                      const std::function<void(size_t,size_t)>&)> fast_prompt_prefix;
+    // Option A with the split moved to B (split_eff = B < the first image): the same answers as fast_vision_decide /
+    // fast_vision_prompt; the route / request INFO lines end with " pin_split=1".  Empty: Option A keeps its split.
+    std::function<int(const Request&,size_t,size_t)> fast_vision_pin_decide;
+    std::function<int(const Request&,size_t,std::vector<float>&,Stats&,std::string&,const std::atomic<bool>&,
+                      const std::function<void(size_t,size_t)>&)> fast_vision_pin_prompt;
+    size_t pin_fast_min = 0;              // FastRouteConfig::min_tokens (the DLL does not read a prefix below it)
+    size_t pin_max_suffix = 4096;         // --prefix-cache-pin-max-suffix (0: never split on a fast route)
     Sequence(Engine& e, int64_t ctx, int max_batch, std::vector<int64_t> stops, MtpStep mtp_step = {}, PromptStep prompt = {})
         : engine(e), context(ctx), batch(max_batch), eog(std::move(stops)), mtp(std::move(mtp_step)),prompt_step(std::move(prompt)) { logits_digest().prime(); }
     ~Sequence() { if(prompt_snapshot_clear)prompt_snapshot_clear(); }
@@ -578,6 +619,20 @@ public:
         const bool ipr=image_prefix_reuse && bool(image_spans_of);
         std::vector<ImageSpan> cur_spans;
         bool cur_spans_ok=true;
+        // GLMNEXT-32 Phase 2 (M6): prefix_pin_observe once at every return of this block (cancel included), never when
+        // an exception leaves it (ERR).  Declared after r, cur_spans and cur_spans_ok: destroyed before them.
+        struct PinObserveGuard {
+            const PinObserve& f; const Request& q; const Result& res; const std::vector<ImageSpan>& sp; const bool& ok;
+            const int exc0;
+            PinObserveGuard(const PinObserve& f_,const Request& q_,const Result& r_,const std::vector<ImageSpan>& s_,const bool& o_)
+                : f(f_),q(q_),res(r_),sp(s_),ok(o_),exc0(std::uncaught_exceptions()) {}
+            PinObserveGuard(const PinObserveGuard&)=delete;
+            PinObserveGuard& operator=(const PinObserveGuard&)=delete;
+            ~PinObserveGuard() { if(f && std::uncaught_exceptions()==exc0) { try { f(q,res,sp,ok); } catch(...) {} } }
+        } pin_observe_guard(prefix_pin_observe,req,r,cur_spans,cur_spans_ok);
+        // GLMNEXT-32 Phase 2 (B3-3): a fast restart drops the RAM reuse; prefix_cache_kind / prefix_cache_reused follow
+        // (the two Phase 1 fields get the same values as before)
+        auto drop_ram_reuse=[&]{r.prefix_cache_used=false;r.prefix_cache_entry_id=0;r.prefix_cache_kind=0;r.prefix_cache_reused=0;};
         if(ipr && !req.vision_path.empty()) {
             const auto t=Clock::now();
             try { cur_spans=image_spans_of(req); } catch(const std::exception&) { cur_spans.clear(); cur_spans_ok=false; }
@@ -647,6 +702,8 @@ public:
                 r.reused=fed.size();
                 r.prefix_cache_used=true;
                 r.prefix_cache_entry_id=ram_hit.id;
+                r.prefix_cache_kind=ram_hit.pinned ? 2 : 1;       // GLMNEXT-32 Phase 2
+                r.prefix_cache_reused=fed.size();
                 if(snapshots)r.prompt_reuse_reason="ram_cache";
             }
         } else if (fed_ok) {
@@ -706,14 +763,66 @@ public:
         };
         auto start = Clock::now();
         bool fast_done=false;
+        // GLMNEXT-32 Phase 2 (P0): the pin plan, once, after the reuse is known and before every fast route decision
+        // (host only: no engine call, no stdout).  From here pin_B only ever drops to 0.
+        PrefixPinDecision pin;
+        if(prefix_pin_plan && !stop.load()) pin=prefix_pin_plan(req,cur_spans,cur_spans_ok,r.reused);
+        size_t pin_B=pin.split<req.ids.size() && pin.split>r.reused ? pin.split : 0;
+        if(prefix_pin_plan)r.prefix_pin_reason=pin.reason;
+        size_t fast_pin_begin=0;                            // the text FastPF prefix import left the engine at pin_B
+        auto pin_export=[&](bool approx) {                  // only with engine.position()==pin_B && fed==ids[0, pin_B)
+            if(!prefix_pin_save)return;
+            if(stop.load()) {r.prefix_pin_reason="cancelled";return;}
+            const auto t=Clock::now();
+            std::string err;
+            try {
+                const std::vector<int32_t> pre(req.ids.begin(),req.ids.begin()+std::ptrdiff_t(pin_B));
+                r.prefix_pin_saved=prefix_pin_save(pre,logits,approx,pin.origin,err);
+            } catch(const std::bad_alloc&) {
+                r.prefix_pin_saved=false;
+            }
+            if(!r.prefix_pin_saved)r.prefix_pin_reason="export_failed";
+            r.prefix_pin_save_ms=elapsed(t);
+            r.prefix_pin_len=r.prefix_pin_saved ? pin_B : 0;
+        };
         if(fast_prompt_decide && fast_prompt && req.vision_path.empty() && !stop.load() && r.reused<req.ids.size() &&
            req.ids.size()-r.reused>size_t(short_max)) {
             const int how=fast_prompt_decide(req,r.reused);
+            // GLMNEXT-32 Phase 2: a fast route keeps the pin only when the DLL can read [0, B) and the suffix the current
+            // path then reads stays short; otherwise no split - the ordinary call over [0, N), never the current path
+            // in place of the DLL (B1-2).
+            bool use_prefix=false;
+            if(pin_B>0 && how!=0) {
+                if(fast_prompt_prefix && pin_B>=pin_fast_min && req.ids.size()-pin_B<=pin_max_suffix) use_prefix=true;
+                else {r.prefix_pin_reason=(!fast_prompt_prefix || pin_B<pin_fast_min) ? "fast_short_prefix" : "suffix_long";pin_B=0;}
+            }
+            auto prefix_imported=[&](const Stats& st) {     // the engine holds the DLL's state at pin_B
+                fed.assign(req.ids.begin(),req.ids.begin()+std::ptrdiff_t(pin_B));
+                approximate_prefix=true;                     // imported: not bit-equal; N4: no digest row for it
+                add_transfer_counts(r,st,0);
+                add_expert_counts(r,st);
+                pin_export(true);
+                fast_pin_begin=pin_B;                        // the current path reads [B, N) below
+                r.prefix_pin_route=2;
+            };
             if(how==2 && r.reused>0) {                      // R2: read the whole prompt again from position 0
-                reset_sequence();r.reused=0;r.prompt_snapshot_used=false;r.prefix_cache_used=false;r.prefix_cache_entry_id=0;
+                reset_sequence();r.reused=0;r.prompt_snapshot_used=false;drop_ram_reuse();
                 if(snapshots)r.prompt_reuse_reason="fast_restart";
             }
             if((how==1 || how==2) && r.reused==0) {
+                bool ordinary=true;                         // GLMNEXT-32 Phase 2: false once the prefix call was taken
+                if(use_prefix) {
+                    Stats st{};std::string err;
+                    const int got=fast_prompt_prefix(req,pin_B,logits,st,err,stop,progress);
+                    if(got==5) {pin_B=0;r.prefix_pin_reason="fast_unplanned";}   // nothing changed: the ordinary call
+                    else {
+                        ordinary=false;
+                        if(got==0) prefix_imported(st);
+                        else if(got==2) {r.kv_len=engine.position();r.snap_prompt_x();reset_sequence();r.finish="cancel";r.prompt_ms=elapsed(start);return r;}
+                        else reset_sequence();              // the failed-prefill cleanup, then the current path (split)
+                    }
+                }
+                if(ordinary) {
                 Stats st{};std::string err;
                 const int got=fast_prompt(req,logits,st,err,stop,progress);
                 if(got==0) {
@@ -724,13 +833,37 @@ public:
                     fast_done=true;
                 } else if(got==2) {r.kv_len=engine.position();r.snap_prompt_x();reset_sequence();r.finish="cancel";r.prompt_ms=elapsed(start);return r;}
                 else reset_sequence();                      // the failed-prefill cleanup, then the current path below
+                }
             } else if(how==3) {                             // GLMNEXT-83 N5 (W206): restart keeping the prefix until taken
                 const bool restart=r.reused>0;
+                bool ordinary=true;                         // GLMNEXT-32 Phase 2: false once the prefix call was taken
+                if(use_prefix) {
+                    Stats st{};std::string err;
+                    std::vector<float> fast_logits;         // the old row stays in `logits` until the import succeeded
+                    const int got=fast_prompt_prefix(req,pin_B,fast_logits,st,err,stop,progress);
+                    // R2-N1: 5 changed nothing - the reuse is kept and the ordinary call below decides the drop
+                    if(got==5) {pin_B=0;r.prefix_pin_reason="fast_unplanned";}
+                    else {
+                        ordinary=false;
+                        if(restart && got!=4) {             // the engine replaced (0) or reset (1, 2) the sequence
+                            r.reused=0;r.prompt_snapshot_used=false;drop_ram_reuse();
+                            if(snapshots)r.prompt_reuse_reason="fast_restart";
+                        }
+                        if(got==0) {
+                            fed.clear();last_vision=false;mtp_previous={};fed_spans.clear();clear_prompt();
+                            logits.swap(fast_logits);
+                            prefix_imported(st);
+                        } else if(got==2) {r.kv_len=engine.position();r.snap_prompt_x();reset_sequence();r.finish="cancel";r.prompt_ms=elapsed(start);return r;}
+                        else if(got==4 && restart) {}       // refused, nothing changed: the split from the reused prefix
+                        else {reset_sequence();r.reused=0;} // the failed-prefill cleanup, then the current path (split)
+                    }
+                }
+                if(ordinary) {
                 Stats st{};std::string err;
                 std::vector<float> fast_logits;             // the old row stays in `logits` until the import succeeded
                 const int got=fast_prompt(req,fast_logits,st,err,stop,progress);
                 if(restart && got!=4) {                     // the engine replaced (0) or reset (1, 2) the sequence
-                    r.reused=0;r.prompt_snapshot_used=false;r.prefix_cache_used=false;r.prefix_cache_entry_id=0;
+                    r.reused=0;r.prompt_snapshot_used=false;drop_ram_reuse();
                     if(snapshots)r.prompt_reuse_reason="fast_restart";
                 }
                 if(got==0) {
@@ -746,6 +879,7 @@ public:
                 } else if(got==2) {r.kv_len=engine.position();r.snap_prompt_x();reset_sequence();r.finish="cancel";r.prompt_ms=elapsed(start);return r;}
                 else if(got==4 && restart) {}               // refused, nothing changed: go on from the reused prefix
                 else {reset_sequence();r.reused=0;}         // the failed-prefill cleanup, then the current path below
+                }
             }
         }
         // GLMNEXT-85 Option B1 (opt-in): the whole image prompt through the DLL (rows injected inside it).  A refusal (4)
@@ -760,7 +894,7 @@ public:
                 std::vector<float> fast_logits;             // the old row stays in `logits` until the import succeeded
                 const int got=fast_vision_full_prompt(req,fast_logits,st,err,stop,progress);
                 if(restart && got!=4) {                     // the engine replaced (0) or reset (1, 2) the sequence
-                    r.reused=0;r.image_reused_spans=0;r.prompt_snapshot_used=false;r.prefix_cache_used=false;r.prefix_cache_entry_id=0;
+                    r.reused=0;r.image_reused_spans=0;r.prompt_snapshot_used=false;drop_ram_reuse();
                     if(snapshots)r.prompt_reuse_reason="fast_restart";
                 }
                 if(got==0) {
@@ -773,6 +907,7 @@ public:
                     add_transfer_counts(r,st,0);
                     add_expert_counts(r,st);
                     fast_done=true;
+                    if(pin_B>0) {r.prefix_pin_reason="vision_full_route";pin_B=0;}   // GLMNEXT-32: an image state, no pin
                 } else if(got==2) {r.kv_len=engine.position();r.snap_prompt_x();reset_sequence();r.finish="cancel";r.prompt_ms=elapsed(start);return r;}
                 else if(got==4) {}                          // refused, nothing changed: Option A / the current path below
                 else {reset_sequence();last_vision=true;r.reused=0;r.image_reused_spans=0;full_failed=true;}   // the failed-prefill cleanup
@@ -780,7 +915,7 @@ public:
         }
         // Where the prompt step / the forward passes below start: the reused prefix (always, without GLMNEXT-85), or the
         // first image position once the vision prefix was imported.
-        size_t prompt_begin=r.reused;
+        size_t prompt_begin=fast_pin_begin ? fast_pin_begin : r.reused;   // GLMNEXT-32: B after the text prefix import
         // GLMNEXT-85 Option A (opt-in): the text before the first image through the DLL, the rest on the prompt step.
         // With image_prefix_reuse a vision request reuses only a vision state whose spans all lie inside the reused
         // length, so r.reused is 0 or past the first span's end: in practice this runs from 0 (restart is kept for
@@ -789,21 +924,34 @@ public:
            !stop.load() && cur_spans.front().begin>0 && uint64_t(cur_spans.front().begin)>uint64_t(r.reused) &&
            uint64_t(cur_spans.front().begin)<uint64_t(req.ids.size())) {
             const size_t split=size_t(cur_spans.front().begin);
-            const int how=fast_vision_decide(req,r.reused,split);
-            auto imported=[&](const Stats& st) {             // engine: position split, a text (DLL) state
-                fed.assign(req.ids.begin(),req.ids.begin()+std::ptrdiff_t(split));
+            // GLMNEXT-32 Phase 2 (B1-3): Option A over [0, B) instead when the pin lies before the first image and the
+            // text [B, split) the prompt step then reads stays short - one decide, one DLL call (split_eff = B)
+            const bool pin_split=pin_B>0 && pin_B<split && fast_vision_pin_decide && fast_vision_pin_prompt &&
+                                 pin_B>=pin_fast_min && split-pin_B<=pin_max_suffix;
+            const size_t split_eff=pin_split ? pin_B : split;
+            const int how=pin_split ? fast_vision_pin_decide(req,r.reused,split_eff) : fast_vision_decide(req,r.reused,split);
+            auto vision_prompt=[&](std::vector<float>& lg,Stats& st,std::string& err) {
+                return pin_split ? fast_vision_pin_prompt(req,split_eff,lg,st,err,stop,progress)
+                                 : fast_vision_prompt(req,split,lg,st,err,stop,progress);
+            };
+            auto imported=[&](const Stats& st) {             // engine: position split_eff, a text (DLL) state
+                fed.assign(req.ids.begin(),req.ids.begin()+std::ptrdiff_t(split_eff));
                 approximate_prefix=true;                     // imported: not bit-equal to the current path's state
                 add_transfer_counts(r,st,0);
                 add_expert_counts(r,st);
-                prompt_begin=split;
+                prompt_begin=split_eff;
+                if(pin_B>0) {                                // GLMNEXT-32 Phase 2: the text state at B can be pinned
+                    if(pin_B==split_eff) {pin_export(true);r.prefix_pin_route=3;}
+                    else {r.prefix_pin_reason="vision_prefix_route";pin_B=0;}   // B < split read past by the DLL
+                }
             };
             if(how==2 && r.reused>0) {                      // R2: read the whole prompt again from position 0
-                reset_sequence();last_vision=true;r.reused=0;prompt_begin=0;r.prompt_snapshot_used=false;r.prefix_cache_used=false;r.prefix_cache_entry_id=0;
+                reset_sequence();last_vision=true;r.reused=0;prompt_begin=0;r.prompt_snapshot_used=false;drop_ram_reuse();
                 if(snapshots)r.prompt_reuse_reason="fast_restart";
             }
             if((how==1 || how==2) && r.reused==0) {
                 Stats st{};std::string err;
-                const int got=fast_vision_prompt(req,split,logits,st,err,stop,progress);
+                const int got=vision_prompt(logits,st,err);
                 if(got==0) imported(st);
                 else if(got==2) {r.kv_len=engine.position();r.snap_prompt_x();reset_sequence();r.finish="cancel";r.prompt_ms=elapsed(start);return r;}
                 else {reset_sequence();last_vision=true;}  // the failed-prefill cleanup, then the whole prompt below
@@ -811,9 +959,9 @@ public:
                 const bool restart=r.reused>0;
                 Stats st{};std::string err;
                 std::vector<float> fast_logits;
-                const int got=fast_vision_prompt(req,split,fast_logits,st,err,stop,progress);
+                const int got=vision_prompt(fast_logits,st,err);
                 if(restart && got!=4) {
-                    r.reused=0;prompt_begin=0;r.prompt_snapshot_used=false;r.prefix_cache_used=false;r.prefix_cache_entry_id=0;
+                    r.reused=0;prompt_begin=0;r.prompt_snapshot_used=false;drop_ram_reuse();
                     if(snapshots)r.prompt_reuse_reason="fast_restart";
                 }
                 if(got==0) {
@@ -829,10 +977,52 @@ public:
         // short_pass tokens: those take the decode path (V100, cached experts, graphs) instead of the prompt path,
         // which copies every selected expert to the 5090 (a 9-token suffix took 0.69 s - Codex S).  The prompt callback
         // (layer-major) is for long prompts: a suffix of <= short_max tokens stays on the decode passes (GLM53FLASH-82).
+        // GLMNEXT-32 Phase 2 (B3-1): the split on the current path - [prompt_begin, B) (an image request's text before its
+        // first image goes through the text prompt step), the export, then [B, N); each phase picks its chunk and path
+        // from its own length.  pin_B == 0 (every request without auto-pin), an export already tried, or a fast import:
+        // the lines below this branch run unchanged.
+        const bool pin_split_path=pin_B>prompt_begin && !fast_done && !stop.load();
+        if(pin_split_path) {
+            auto segment=[&](size_t from,size_t to,bool last)->bool {   // false: cancelled inside the prompt step
+                const size_t seg=to-from;
+                const size_t seg_chunk=seg<=size_t(short_max) ? size_t(std::max(1,std::min(short_pass,batch))) : size_t(batch);
+                const bool seg_path=last_vision || (route.use_callback && seg>size_t(short_max));
+                if(prompt_step && seg_path && from<to && !stop.load()) {
+                    Request sub;
+                    const Request* q=&req;
+                    if(to<req.ids.size()) {                 // Phase A: the text [0, B) only
+                        sub.max_new=req.max_new;sub.sampling=req.sampling;
+                        sub.ids.assign(req.ids.begin(),req.ids.begin()+std::ptrdiff_t(to));
+                        q=&sub;
+                    }
+                    Stats st{};std::string err;
+                    auto report=[&](size_t n,size_t){progress(from+n,req.ids.size());};   // always of N
+                    if(!prompt_step(*q,from,logits,st,err,stop,report)) {
+                        if(stop.load())return false;
+                        throw std::runtime_error(err);
+                    }
+                    fed.insert(fed.end(),req.ids.begin()+std::ptrdiff_t(from),req.ids.begin()+std::ptrdiff_t(to));
+                    approximate_prefix=approximate_prefix || route.approximate;
+                    if(last)logits_digest().row(logits);     // N4: the Phase A row is not a digest row
+                    add_transfer_counts(r,st,0);
+                    add_expert_counts(r,st);
+                } else for(size_t read=from; read<to && !stop.load();) {   // forward: a row per chunk, as before
+                    const int n=int(std::min(seg_chunk,to-read));
+                    forward(req.ids.data()+read,n);
+                    read+=size_t(n);
+                    progress(read,req.ids.size());
+                }
+                return true;
+            };
+            if(!segment(prompt_begin,pin_B,false)) {r.kv_len=engine.position();r.snap_prompt_x();reset_sequence();r.finish="cancel";r.prompt_ms=elapsed(start);return r;}
+            if(!stop.load()) {r.prefix_pin_route=1;pin_export(approximate_prefix);}
+            else {r.prefix_pin_reason="cancelled";}         // a cancel inside Phase A: no pin
+            if(!segment(pin_B,req.ids.size(),true)) {r.kv_len=engine.position();r.snap_prompt_x();reset_sequence();r.finish="cancel";r.prompt_ms=elapsed(start);return r;}
+        }
         const size_t todo = req.ids.size() - std::min(req.ids.size(), prompt_begin);
         const size_t chunk = todo <= size_t(short_max) ? size_t(std::max(1, std::min(short_pass, batch))) : size_t(batch);
         const bool prompt_path = last_vision || (route.use_callback && todo > size_t(short_max));
-        if(fast_done) {
+        if(fast_done || pin_split_path) {
         } else if(prompt_step && prompt_path && prompt_begin<req.ids.size() && !stop.load()) {
             Stats st{};std::string err;
             auto report=[&](size_t n,size_t){progress(prompt_begin+n,req.ids.size());};
@@ -891,6 +1081,10 @@ public:
             }
             r.prefix_cache_save_ms=elapsed(t);
         }
+        // GLMNEXT-32 Phase 2 (B3-2): B == N - the entry just saved (or already present) becomes a pin
+        if(pin.promote_end && prefix_pin_promote && !last_vision && !stop.load() && fed==req.ids &&
+           engine.position()==int64_t(req.ids.size()))
+            r.prefix_pin_promoted=prefix_pin_promote(req.ids,pin.origin);
         r.prompt_ms = elapsed(start) + r.prompt_snapshot_restore_ms + r.prefix_cache_restore_ms;
         r.prompt_h2d_bytes=r.h2d_bytes;r.prompt_d2h_bytes=r.d2h_bytes;r.prompt_v100_bytes=r.v100_bytes;
         r.snap_prompt_x();                                                                               // W229

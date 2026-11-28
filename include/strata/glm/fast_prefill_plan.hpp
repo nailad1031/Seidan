@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -150,6 +151,71 @@ inline bool env_kv_in_place_enabled() noexcept {
     const char* v = std::getenv("SEIDAN_FASTPF_KV_IN_PLACE");
     if (!v || !*v) v = std::getenv("STRATA_GLM_FASTPF_KV_IN_PLACE");
     return parse_kv_in_place_env(v);
+}
+
+/// Quantized kv_in_place kill switch (SEIDAN_FASTPF_KV_IN_PLACE_QUANT / STRATA_GLM_FASTPF_KV_IN_PLACE_QUANT).
+/// Default (unset / empty): fp16 only (Q8/Q4 require explicit opt-in via "q8" or "all" plus matching DLL caps).
+/// Exact match only: "fp16" -> Fp16Only, "q8" -> Fp16AndQ8, "all" -> All; any other non-empty value -> Invalid
+/// (fail-closed to fp16 only; Engine::open logs one warning line to stderr).
+enum class KvInPlaceQuantPolicy : int {
+    Fp16Only = 0,
+    Fp16AndQ8 = 1,
+    All = 2,
+    Invalid = -1,
+};
+
+inline KvInPlaceQuantPolicy parse_kv_in_place_quant_env(const char* v) noexcept {
+    if (!v || !*v) return KvInPlaceQuantPolicy::Fp16Only;
+    if (std::strcmp(v, "fp16") == 0) return KvInPlaceQuantPolicy::Fp16Only;
+    if (std::strcmp(v, "q8") == 0) return KvInPlaceQuantPolicy::Fp16AndQ8;
+    if (std::strcmp(v, "all") == 0) return KvInPlaceQuantPolicy::All;
+    return KvInPlaceQuantPolicy::Invalid;
+}
+
+inline bool kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy policy, int kvq_mode) noexcept {
+    if (kvq_mode == 0) return true;
+    if (kvq_mode == 1) return policy == KvInPlaceQuantPolicy::Fp16AndQ8 || policy == KvInPlaceQuantPolicy::All;
+    if (kvq_mode == 2) return policy == KvInPlaceQuantPolicy::All;
+    return false;
+}
+
+inline const char* env_kv_in_place_quant_raw(const char** out_name = nullptr) noexcept {
+    const char* v = std::getenv("SEIDAN_FASTPF_KV_IN_PLACE_QUANT");
+    if (v && *v) {
+        if (out_name) *out_name = "SEIDAN_FASTPF_KV_IN_PLACE_QUANT";
+        return v;
+    }
+    v = std::getenv("STRATA_GLM_FASTPF_KV_IN_PLACE_QUANT");
+    if (v && *v) {
+        if (out_name) *out_name = "STRATA_GLM_FASTPF_KV_IN_PLACE_QUANT";
+        return v;
+    }
+    if (out_name) *out_name = "SEIDAN_FASTPF_KV_IN_PLACE_QUANT";
+    return nullptr;
+}
+
+/// Sanitize a raw environment value into a single-line bounded printable string for stderr warnings.
+inline std::string sanitize_kv_in_place_quant_env_for_log(const char* v, size_t max_len = 64) {
+    std::string out;
+    if (!v) return out;
+    for (size_t i = 0; v[i] != '\0'; ++i) {
+        if (out.size() >= max_len) {
+            out += "...";
+            break;
+        }
+        const unsigned char c = static_cast<unsigned char>(v[i]);
+        out.push_back((c >= 0x20u && c <= 0x7Eu) ? static_cast<char>(c) : '_');
+    }
+    return out;
+}
+
+inline KvInPlaceQuantPolicy env_kv_in_place_quant_policy() noexcept {
+    return parse_kv_in_place_quant_env(env_kv_in_place_quant_raw());
+}
+
+// Test / diagnostic helper only: Engine::open reads and caches the policy once at open.
+inline bool env_kv_in_place_quant_allowed(int kvq_mode) noexcept {
+    return kv_in_place_quant_policy_allows(env_kv_in_place_quant_policy(), kvq_mode);
 }
 
 /// One main layer as program.py metadata() describes it (attention 'kda' or 'mla-dsa', dense FFN).

@@ -33,6 +33,12 @@
 //                  Engine::fast_prefill_images_ready; Engine::fast_prefill_images with the rows.  run_vision_full answers 4
 //                  for any refusal before anything changed (Sequence then tries Option A, else the current path).  The
 //                  INFO lines end with " vision_full=1 total=<N>" / " vision_full=1 image_rows=<K>".
+// GLMNEXT-32 Phase 2 (opt-in, --prefix-cache-auto-pin 1; every call above unchanged):
+//   run_prefix(ids, B)  Engine::fast_prefill over the text prefix [0, B) after decide answered over [0, N): no second
+//                  decide and no route INFO line; the plan for B is read with Engine::fast_prefill_plan (no side
+//                  effects) and 5 is answered - nothing changed - when it cannot be used (Sequence then makes the
+//                  ordinary run() call).  PP lines are of N; the request INFO line ends with " pin_split=<B> total=<N>".
+//   decide_vision / run_vision with pin = true: Option A over [0, B) (split_eff = B); both lines end with " pin_split=1".
 #pragma once
 
 #include <algorithm>
@@ -125,8 +131,8 @@ public:
     /// [0, split) (split = the first image position).  Both paths read [split, N) on the current path afterwards, so the
     /// comparison is fast(split) * (1 + margin) against (split - begin) / tps: fast_prefill_route over n = split.  The
     /// INFO line is the text one over n = split plus " vision_split=<split> total=<N>" at its end.
-    int decide_vision(const std::vector<int32_t>& ids, size_t begin, size_t split) {
-        return decide_impl(ids, split > 0 && split < ids.size() ? split : 0, begin, false, kVisionPrefix);
+    int decide_vision(const std::vector<int32_t>& ids, size_t begin, size_t split, bool pin = false) {
+        return decide_impl(ids, split > 0 && split < ids.size() ? split : 0, begin, false, kVisionPrefix, {}, pin);
     }
 
     /// GLMNEXT-85 Option B1 (--fast-prefill-vision-full 1): the text rule over the whole image prompt [0, N) (the DLL
@@ -141,9 +147,9 @@ public:
     }
 
 private:
-    enum Mode { kText = 0, kVisionPrefix = 1, kVisionFull = 2 };
+    enum Mode { kText = 0, kVisionPrefix = 1, kVisionFull = 2, kPinPrefix = 3 };
     int decide_impl(const std::vector<int32_t>& ids, size_t prefix, size_t begin, bool has_image, int mode,
-                    const std::string& veto = {}) {
+                    const std::string& veto = {}, bool pin = false) {
         const bool vision = mode == kVisionPrefix;
         const int64_t n = int64_t(prefix);
         FastRoutePlan rp;
@@ -191,13 +197,14 @@ private:
             char x[96];
             std::snprintf(x, sizeof x, " vision_split=%lld total=%zu", (long long) n, ids.size());
             out += x;
+            if (pin) out += " pin_split=1";               // GLMNEXT-32 Phase 2: split_eff = B (server.py ignores it)
         }
         if (mode == kVisionFull) {                        // GLMNEXT-85 B1: trailing keys (server.py keeps only its own)
             char x[64];
             std::snprintf(x, sizeof x, " vision_full=1 total=%zu", ids.size());
             out += x;
         }
-        // Opus 5.5 P2-2: keep default Tier 0 (v2_default, iq_chunk=0, kv_in_place=0) INFO lines backward-compatible.
+        // Keep default Tier 0 (v2_default, iq_chunk=0, kv_in_place=0) INFO lines backward-compatible.
         const bool non_default_tier = (!rp.tier.empty() && rp.tier != "v2_default") || rp.iq_chunk != 0 || rp.kv_in_place;
         if (non_default_tier) {
             char x[128];
@@ -220,9 +227,29 @@ public:
     /// monotonic line the client sees for a whole prompt.  Return values as run(); the request INFO line is run()'s over
     /// n = split plus " vision_split=<split> total=<N>".
     int run_vision(const std::vector<int32_t>& ids, size_t split, std::vector<float>& logits, Stats& st, std::string& err,
-                   const std::atomic<bool>& stop, const std::function<void(size_t, size_t)>& progress) {
+                   const std::atomic<bool>& stop, const std::function<void(size_t, size_t)>& progress, bool pin = false) {
         if (split < 1 || split >= ids.size()) throw std::invalid_argument("fast prefill: invalid vision split");
-        return run_impl(ids, split, kVisionPrefix, 0, text_call(ids, stop), logits, st, err, stop, progress);
+        return run_impl(ids, split, kVisionPrefix, 0, text_call(ids, stop), logits, st, err, stop, progress, pin);
+    }
+
+    /// GLMNEXT-32 Phase 2 (auto-pin): Engine::fast_prefill over the text prefix [0, B) of a text request after decide
+    /// took the fast route for [0, N).  decide is not called again (no second route line); the plan for n = B comes from
+    /// Engine::fast_prefill_plan (a query without side effects).  5: the plan cannot be used (not ok, no pass, more passes
+    /// than --fast-prefill-max-passes, above --fast-prefill-max), nothing changed - the caller makes the ordinary run().
+    /// Otherwise the answers of run() (4 only after decide 3); the ticker and the calibration use the plan for B.
+    int run_prefix(const std::vector<int32_t>& ids, size_t B, std::vector<float>& logits, Stats& st, std::string& err,
+                   const std::atomic<bool>& stop, const std::function<void(size_t, size_t)>& progress) {
+        if (B < 1 || B >= ids.size()) throw std::invalid_argument("fast prefill: invalid pin split");
+        if (!engine_.fast_prefill_on() || B > size_t(kFastMaxTotal) || B > size_t(std::max(cfg_.max_tokens, 0))) return 5;
+        const FastPrefillPlan p = engine_.fast_prefill_plan(int(B));
+        const int passes = int(p.passes.size());
+        if (!p.ok || passes < 1 || passes > cfg_.max_passes) return 5;
+        last_raw_s_ = p.est_s;
+        last_est_s_ = cfg_.calib || cfg_.est_scale != 1.0 ? calib_.est_fast(p.est_s, passes) : p.est_s;
+        last_passes_ = passes;
+        last_need_ = p.need;
+        last_cap_ = p.lend_cap;
+        return run_impl(ids, B, kPinPrefix, 0, text_call(ids, stop), logits, st, err, stop, progress);
     }
 
     /// GLMNEXT-85 Option B1: Engine::fast_prefill_images over the whole image prompt [0, N) with `images` (absolute
@@ -255,9 +282,11 @@ private:
     template <class Call>
     int run_impl(const std::vector<int32_t>& ids, size_t prefix, int mode, size_t image_rows, Call call,
                  std::vector<float>& logits, Stats& st, std::string& err, const std::atomic<bool>& /*stop: in call*/,
-                 const std::function<void(size_t, size_t)>& progress) {
+                 const std::function<void(size_t, size_t)>& progress, bool pin = false) {
         const bool vision = mode == kVisionPrefix;
         const bool full = mode == kVisionFull;
+        const bool pin_prefix = mode == kPinPrefix;
+        const bool partial = vision || pin_prefix;        // GLMNEXT-32 (B1-4): PP is read (< prefix) of the whole N
         const int n = int(prefix);
         const size_t total = ids.size();
         FastPrefillInfo info;
@@ -267,10 +296,10 @@ private:
         const auto t0 = std::chrono::steady_clock::now();
         bool ok = false;
         {
-            // GLMNEXT-85: the vision prefix reports read (< split) of the whole prompt's total
+            // GLMNEXT-85: the vision prefix reports read (< split) of the whole prompt's total (GLMNEXT-32: the pin prefix too)
             std::function<void(size_t, size_t)> of_total;
-            if (vision && progress) of_total = [&progress, total](size_t read, size_t) { progress(read, total); };
-            FastProgressTicker ticker(vision ? of_total : progress, size_t(n), tick_s);
+            if (partial && progress) of_total = [&progress, total](size_t read, size_t) { progress(read, total); };
+            FastProgressTicker ticker(partial ? of_total : progress, size_t(n), tick_s);
             ok = call(n, logits, st, err, info);          // fast_prefill, or (B1) fast_prefill_images
             ticker.stop();
         }
@@ -311,8 +340,10 @@ private:
         if (!info.detail.empty()) tail(" detail=%s", fast_info_token(info.detail).c_str());
         if (calib) tail(" est_raw_s=%.1f cold=%d calib=%s", last_raw_s_, int(cold), fast_calib_update_name(cu));
         if (vision) tail(" vision_split=%d total=%zu", n, total);   // GLMNEXT-85 (vision prefix only)
+        if (vision && pin) tail("%s", " pin_split=1");          // GLMNEXT-32 Phase 2: Option A at split_eff = B
+        if (pin_prefix) tail(" pin_split=%d total=%zu", n, total);   // GLMNEXT-32 Phase 2 (text prefix [0, B))
         if (full) tail(" vision_full=1 image_rows=%zu", image_rows);   // GLMNEXT-85 B1 (whole image prompt only)
-        // Opus 5.5 P2-2: keep default Tier 0 (v2_default, iq_chunk=0, kv_in_place=0) INFO lines backward-compatible.
+        // Keep default Tier 0 (v2_default, iq_chunk=0, kv_in_place=0) INFO lines backward-compatible.
         const bool non_default_tier = (!info.tier.empty() && info.tier != "v2_default") || info.iq_chunk != 0 || info.kv_in_place;
         if (non_default_tier)
             tail(" tier=%s iq_chunk=%d kv_in_place=%d",
@@ -320,7 +351,7 @@ private:
         if (print_) print_(line);
         if (calib) print_calib_if_changed();
         if (out == 3) throw std::runtime_error(err.empty() ? std::string("fast prefill: engine broken") : err);
-        if (out == 0 && progress) progress(size_t(n), vision ? total : size_t(n));
+        if (out == 0 && progress) progress(size_t(n), partial ? total : size_t(n));
         return out;
     }
 

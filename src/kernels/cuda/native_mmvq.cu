@@ -1495,6 +1495,13 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 }
 
 #ifndef __HIPCC__
+namespace {
+gemm_detail::DeviceTcProbeCache& dense_tc_cache() {
+    static gemm_detail::DeviceTcProbeCache cache;
+    return cache;
+}
+} // namespace
+
 bool native_gemm_supported(int type) noexcept { return type == 8 || type == 14 || type == 21 || type == 22 || type == 23; }
 
 std::size_t native_gemm_q8_1_bytes(int64_t ni, int64_t nt) {
@@ -1512,17 +1519,25 @@ void native_gemm_quantize_q8_1(const float* x, void* q, int64_t ni, int64_t nt, 
     quantize_q8_1_rows(x, nt, ni, q, stream);
 }
 
-void native_gemm_q8_1(int type, const void* w, const void* q, float* y,
-                     int64_t ni, int64_t no, int64_t nt, void* stream) {
+NativeInt8TcProbe native_dense_tensor_core_probe(int device) {
+    return dense_tc_cache().probe(device, reinterpret_cast<const void*>(gemm_detail::dense<8>));
+}
+
+void native_gemm_q8_1_dispatch(int type, const void* w, const void* q, float* y,
+                               int64_t ni, int64_t no, int64_t nt, void* stream,
+                               bool allow_tensor_core) {
     (void) native_gemm_q8_1_bytes(ni, nt);
     if (!native_gemm_supported(type) || no <= 0 || no > INT_MAX || (type != 8 && ni%256) || nt > 64*65535)
         throw std::invalid_argument("native GEMM: unsupported type or shape");
     // At T=9 every measured real shape favors MMVQ; by T=64 the
-    // quantization-inclusive GEMM wins. Quantize all tokens once either way.
-    if (nt < 64) {
-        for (int64_t c = 0; c < nt; c += 8)
-            native_mmvq(type, w, (const block_q8_1*)q + c*(ni/32), y+c*no,
-                        int(ni), int(no), int(std::min<int64_t>(8, nt-c)), stream);
+    // quantization-inclusive GEMM wins on sm_120. Non-sm_120 devices or
+    // disabled TC stay on the 8-column MMVQ loop over the already quantized Q8_1 rows.
+    if (!native_gemm_use_tensor_core(nt, allow_tensor_core)) {
+        for (int64_t c = 0; c < nt; c += 8) {
+            const NativeMmvqChunk ch = native_gemm_mmvq_chunk(c, ni, no, nt);
+            native_mmvq(type, w, (const block_q8_1*)q + ch.q8_block_offset, y + ch.y_offset,
+                        int(ni), int(no), ch.ncols, stream);
+        }
         return;
     }
     const dim3 grid(unsigned((no+31)/32), unsigned((nt+63)/64));
@@ -1536,6 +1551,23 @@ void native_gemm_q8_1(int type, const void* w, const void* q, float* y,
     else gemm_detail::dense<23><<<grid, 128, 0, s>>>(W, iq_row_bytes(type,ni), x, y, int(ni), int(no), int(nt));
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("native GEMM: ")+cudaGetErrorString(e));
+}
+
+void native_gemm_q8_1(int type, const void* w, const void* q, float* y,
+                     int64_t ni, int64_t no, int64_t nt, void* stream) {
+    (void) native_gemm_q8_1_bytes(ni, nt);
+    if (!native_gemm_supported(type) || no <= 0 || no > INT_MAX || (type != 8 && ni%256) || nt > 64*65535)
+        throw std::invalid_argument("native GEMM: unsupported type or shape");
+    const bool allow_tc = nt >= 64 && dense_tc_cache().lazy_available(
+        stream, reinterpret_cast<const void*>(gemm_detail::dense<8>), "native_dense_tc");
+    native_gemm_q8_1_dispatch(type, w, q, y, ni, no, nt, stream, allow_tc);
+}
+#else
+NativeInt8TcProbe native_dense_tensor_core_probe(int device) {
+    NativeInt8TcProbe r;
+    r.device = device;
+    r.reason = "hip_backend";
+    return r;
 }
 #endif
 

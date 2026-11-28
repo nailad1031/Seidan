@@ -48,6 +48,8 @@ struct DsaCache {
     // KV cache quantization of `latent` (kv_quant.hpp): 0 fp16 (legacy layout and kernels), 1 q8, 2 q4.  For 1 / 2
     // `latent` holds cap rows of kvq::row_bytes(latent_quant) bytes (the pointer type is kept: the allocation, the
     // elastic segments and the graphs see one buffer); key / gate / pooled are F16 in every mode.  Fixed at open.
+    // Alignment precondition: `latent` must be at least 4-byte aligned for q8 (544 B/row) and 2-byte aligned for q4
+    // (288 B/row); CUDA device allocations (`cudaMalloc`) are 256-byte aligned and row strides are multiples of 32 B.
     int32_t latent_quant = 0;
 };
 
@@ -257,12 +259,15 @@ void dsa_attention(DsaCache c, const float* q_abs, const int32_t* sel, const int
 void dsa_attention_lean(DsaCache c, const float* q_abs, const int32_t* sel, const int32_t* n_sel, float* o_lat, int T,
                         float scale, float* work, void* stream);
 /// Opt-in version (switch dsa_partial_v2, GLM53FLASH-84): one 128-thread block covers heads_per_block (1, 2 or 4)
-/// heads of one token, loading and converting every latent value once for them (the legacy kernel fetched a row once
-/// per head and twice per block); every per-head float operation and its order are dsa_attention's, so o_lat is
-/// bitwise equal to dsa_attention's; `work` differs only in the unread part of empty chunks, exactly like
-/// dsa_attention_lean.  Same work size and arguments; the partial grid is dim3(kMlaHeads / heads_per_block,
-/// kAttnChunks, T), the combine is unchanged.  A latent base that is not 8-byte aligned or a heads_per_block outside
-/// {1, 2, 4} runs dsa_attention instead.
+/// heads of one token, loading and converting (or dequantizing for q8 / q4) every latent value once for them (the
+/// legacy kernel fetched a row once per head and twice per block); every per-head float operation and its order are
+/// dsa_attention's, so o_lat is bitwise equal to dsa_attention's; `work` differs only in the unread part of empty
+/// chunks (for fp16 vs dsa_attention; for q8 / q4 both leave empty chunks' part[2..513] untouched).  Same work size
+/// and arguments; the partial grid is dim3(kMlaHeads / heads_per_block, kAttnChunks, T), the combine is unchanged.
+/// For fp16, a latent base that is not 8-byte aligned or a heads_per_block outside {1, 2, 4} runs dsa_attention
+/// instead.  For q8 / q4, `DsaCache::latent` must satisfy the 4-byte (q8) / 2-byte (q4) alignment precondition
+/// (`cudaMalloc` is 256-byte aligned), and a heads_per_block outside {1, 2, 4} falls back to 1-head
+/// dsa_attn_partial_q_kernel.
 void dsa_attention_v2(DsaCache c, const float* q_abs, const int32_t* sel, const int32_t* n_sel, float* o_lat, int T,
                       float scale, float* work, int heads_per_block, void* stream);
 bool dsa_attention_v2_heads_ok(int heads_per_block);   // 1, 2 or 4

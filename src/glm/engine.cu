@@ -21,6 +21,7 @@
 #include "early_pf.hpp"
 #include "strata/glm/token_pf_plan.hpp" // Build 7c B7-3 (opt-in, default OFF): token -> expert prefetch (host only)
 #include "bridge_graph_plan.hpp"        // W247 build 6b C3 (opt-in): STRATA_GLM_BRIDGE_GRAPH's pair rule (host only)
+#include "strata/glm/kda_graph_plan.hpp" // opt-in KDA pointer-state-keyed decode graphs (host only)
 #include "strata/glm/miss_skip.hpp"     // W14-MISSSKIP (opt-in): the host rule            // W8-COPYADV
 #include "strata/glm/v100_tier.hpp"
 #include "strata/glm/expert_transfer_engine_admission.hpp"
@@ -123,6 +124,9 @@ struct Layer {
     float* hist_side[3] = {nullptr, nullptr, nullptr};
     float* kda_side2 = nullptr;                           // after the second token (MTP depth 2)
     float* hist_side2[3] = {nullptr, nullptr, nullptr};
+    // Immutable physical KDA buffer pointers: [0]=initial state, [1]=side, [2]=side2.
+    float* kda_buf[kda_graph::kSlots] = {nullptr, nullptr, nullptr};
+    float* hist_buf[kda_graph::kSlots][3] = {};
     const DevW& w(const std::string& s) const {
         auto it = t.find(s);
         if (it == t.end()) { std::fprintf(stderr, "glm engine: missing tensor %s\n", s.c_str()); std::exit(3); }
@@ -354,16 +358,31 @@ struct KdaGraphState {
         state = nullptr; snapshot = snapshot2 = false; side0 = side1 = nullptr;
     }
 };
+struct BoundGraph {
+    GraphSegment seg;
+    float *r = nullptr, *rn = nullptr;
+    BoundGraph() = default;
+    BoundGraph(const BoundGraph&) = delete;
+    BoundGraph& operator=(const BoundGraph&) = delete;
+    BoundGraph(BoundGraph&& o) noexcept
+        : seg(std::move(o.seg)), r(std::exchange(o.r, nullptr)), rn(std::exchange(o.rn, nullptr)) {}
+    void clear() {
+        seg.clear();
+        r = rn = nullptr;
+    }
+};
 struct DecodeGraphs {
-    GraphSegment prefix, experts, finish;
-    GraphSegment bridge;                                  // W247 C3 (opt-in): finish(this layer) + prefix(the next)
-    KdaGraphState prefix_kda, bridge_kda;                 // bridge_kda: the next layer's KDA nodes in `bridge`
-    float *prefix_r = nullptr, *prefix_rn = nullptr, *finish_r = nullptr, *finish_rn = nullptr;
-    float *bridge_r = nullptr, *bridge_rn = nullptr;      // W247 C3: (R, Rn) at the bridge's capture
+    std::array<BoundGraph, kda_graph::kKeyCount> prefix_slots; // key 0..5 (non-KDA / legacy uses only [0])
+    GraphSegment experts, finish;
+    std::array<BoundGraph, kda_graph::kKeyCount> bridge_slots; // key 0..5 (non-KDA / legacy uses only [0])
+    KdaGraphState prefix_kda, bridge_kda;                 // legacy fallback (kda_graph_keyed == false)
+    float *finish_r = nullptr, *finish_rn = nullptr;
     int hit_first = 0;                                    // GLM53FLASH-125: the mode the experts segment was captured in
     /// every segment of this (layer, T); the next use captures afresh (the node handles are rewritten by then)
     void clear_all() {
-        prefix.clear(); experts.clear(); finish.clear(); bridge.clear();
+        for (BoundGraph& b : prefix_slots) b.clear();
+        experts.clear(); finish.clear(); finish_r = finish_rn = nullptr;
+        for (BoundGraph& b : bridge_slots) b.clear();
         prefix_kda.reset(); bridge_kda.reset();
     }
 };
@@ -904,15 +923,23 @@ struct Engine::Impl {
     int fast_opt_mask = 0;
     PrefixBufferPool fast_img_pool;
     bool import_skip_finite = false;
-    bool import_allow_kv_in_place = false;                 // Opus 5.5 P1-2: armed ONLY by fast_prefill_run after v3/img_v2 success
+    int import_kv_in_place_quant = -1;                    // armed ONLY by fast_prefill_run with sent kvq_mode (0/1/2); -1 = disarmed
+    fastpf::KvInPlaceQuantPolicy fast_kv_in_place_quant_policy = fastpf::KvInPlaceQuantPolicy::Fp16Only;
     std::string fast_pack;                                // the DLL's pack argument
-    /// R7.4 Phase 2C safety interlock: kv_in_place is active ONLY when DLL supports v3/img_v2 + fp16 KV (kvq_mode==0)
-    /// + NextN loaded (12 MLA layers) + opt-in env SEIDAN_FASTPF_KV_IN_PLACE=1 + kv_in_place sink factory provided.
+    /// Safety interlock: kv_in_place is active when DLL supports v3/img_v2 + NextN loaded (12 MLA layers)
+    /// + opt-in env SEIDAN_FASTPF_KV_IN_PLACE=1 + kv_in_place sink factory provided.
+    /// fp16 (kvq_mode == 0) depends solely on has_kv_in_place() (caps never gates fp16);
+    /// q8/q4 require matching DLL caps bit AND open-time SEIDAN_FASTPF_KV_IN_PLACE_QUANT permission.
     bool fast_kv_in_place_active() const noexcept {
         const FastPrefillOptions& fo = opt.fast_prefill;
-        return fast_on && fo.api == 2 && fo.faces == 1 && fo.workspaces == 1 &&
-               fast_api.has_kv_in_place() && kvq_mode == 0 && has_mtp &&
-               fastpf::env_kv_in_place_enabled() && static_cast<bool>(fo.make_sink_kv_in_place);
+        if (!(fast_on && fo.api == 2 && fo.faces == 1 && fo.workspaces == 1 &&
+              fast_api.has_kv_in_place() && has_mtp &&
+              fastpf::env_kv_in_place_enabled() && static_cast<bool>(fo.make_sink_kv_in_place))) {
+            return false;
+        }
+        if (kvq_mode == kvq::kFp16) return true;
+        return fast_api.supports_kv_in_place_quant(kvq_mode) &&
+               fastpf::kv_in_place_quant_policy_allows(fast_kv_in_place_quant_policy, kvq_mode);
     }
     /// The guard on the DLL thread (pi::error is thread_local there): v1 lease_guard_v1(permit, "", "", now + deadline)
     /// (empty owner / token: the DLL does not check the GPU lock), v2 lease_guard_v2(owner, now + deadline).  Before
@@ -1098,17 +1125,28 @@ struct Engine::Impl {
                 if (p.fast_api.has_chunk_iq() || p.fast_api.has_kv_in_place())
                     std::snprintf(cap_keys, sizeof cap_keys, " chunk_iq=%s kv_in_place=%s",
                                   fast_dll_chunk_iq_export(p.fast_api), fast_dll_kv_in_place_export(p.fast_api));
+                char tail_keys[64] = "";
+                size_t tail_len = 0;
+                if (p.fast_api.has_kv_in_place_caps_export && p.fast_api.has_kv_in_place()) {
+                    const int n = std::snprintf(tail_keys + tail_len, sizeof tail_keys - tail_len,
+                                                " kv_in_place_caps=0x%x", p.fast_api.kv_in_place_caps);
+                    if (n > 0 && size_t(n) < sizeof tail_keys - tail_len) tail_len += size_t(n);
+                }
+                if (p.fast_kv_in_place_active() && p.kvq_mode != 0) {
+                    (void) std::snprintf(tail_keys + tail_len, sizeof tail_keys - tail_len,
+                                         " kv_in_place_quant=%d", p.kvq_mode);
+                }
                 std::fprintf(stderr, "INFO fast_prefill_open api=%d v2_exports=%s device=%d free_before=%llu "
                              "free_after_open=%llu module_bytes=%lld pi_open_ms=%.1f usable0=%llu staging_bytes=%llu "
                              "view_pinned=%zu view_pageable=%zu physical_reserve=%llu faces=%d workspaces=%d dll_thread=1%s "
-                             "sha256=%s dll=%s\n",
+                             "sha256=%s dll=%s%s\n",
                              fo.api, fast_dll_v2_exports(p.fast_api), p.fast_dev,
                              (unsigned long long) p.fast_free_before,
                              (unsigned long long) p.fast_free_after_open,
                              (long long) p.fast_free_before - (long long) p.fast_free_after_open, p.fast_open_ms,
                              (unsigned long long) p.fast_usable0, (unsigned long long) p.fast_staging_bytes, pinned, pageable,
                              (unsigned long long) fo.physical_reserve, fo.faces, fo.workspaces, cap_keys,
-                             fast_lower(fo.dll_sha256).c_str(), fo.dll_path.c_str());
+                             fast_lower(fo.dll_sha256).c_str(), fo.dll_path.c_str(), tail_keys);
             }
             // GLMNEXT-83 WP2 (optional=1, a soft failure only): back to the state of a run without the DLL.  The module
             // stays loaded (fast_dll_system_loader); fast_close runs pi_close when pi_open ran (fast_handle is set
@@ -1116,6 +1154,7 @@ struct Engine::Impl {
             void close() {
                 p.fast_close();
                 p.fast_api = FastPrefillApi{};
+                p.fast_kv_in_place_quant_policy = fastpf::KvInPlaceQuantPolicy::Fp16Only;
                 p.fast_dev = -1;
                 p.fast_usable0 = 0;
                 p.fast_staging_bytes = 0;
@@ -1127,9 +1166,24 @@ struct Engine::Impl {
             void warn(const FastOpenFailure& x) { std::fprintf(stderr, "%s\n", fast_open_skipped_line(x).c_str()); }
         };
         fast_status = FastPrefillStatus{};
+        fast_kv_in_place_quant_policy = fastpf::KvInPlaceQuantPolicy::Fp16Only;
         {
             std::string why;
             fast_status.requested = fast_prefill_mode(opt.fast_prefill, why) != FastPrefillMode::Off;
+        }
+        if (fast_status.requested) {
+            const char* env_name = "SEIDAN_FASTPF_KV_IN_PLACE_QUANT";
+            const char* raw_q = fastpf::env_kv_in_place_quant_raw(&env_name);
+            const fastpf::KvInPlaceQuantPolicy pol = fastpf::parse_kv_in_place_quant_env(raw_q);
+            if (pol == fastpf::KvInPlaceQuantPolicy::Invalid) {
+                const std::string safe_q = fastpf::sanitize_kv_in_place_quant_env_for_log(raw_q);
+                std::fprintf(stderr, "WARN fast_prefill: invalid %s='%s' "
+                                     "(expected fp16, q8, or all); falling back to fp16 only\n",
+                             env_name, safe_q.c_str());
+                fast_kv_in_place_quant_policy = fastpf::KvInPlaceQuantPolicy::Fp16Only;
+            } else {
+                fast_kv_in_place_quant_policy = pol;
+            }
         }
         FastOpenFailure fail;
         bool ok = false;
@@ -1264,12 +1318,13 @@ struct Engine::Impl {
         char image_keys[64] = "";                         // GLMNEXT-85 B1: image calls only, the text line is unchanged
         if (i.vision_full) std::snprintf(image_keys, sizeof image_keys, " vision_full=1 image_rows=%llu",
                                          (unsigned long long) i.image_rows);
-        char tier_keys[128] = "";                         // Opus 5.5 P2-2: omit on default Tier 0 (v2_default, iq_chunk=0, kv_in_place=0)
+        char tier_keys[128] = "";                         // omit on default Tier 0 (v2_default, iq_chunk=0, kv_in_place=0)
         const bool non_default_tier = (!i.tier.empty() && i.tier != "v2_default") || i.iq_chunk != 0 || i.kv_in_place;
         if (non_default_tier) {
             std::string t = i.tier.empty() ? std::string("-") : i.tier;
             for (char& c : t) if (c == ' ' || c == '\t' || c == '\n' || c == '\r') c = '_';
-            std::snprintf(tier_keys, sizeof tier_keys, " tier=%s iq_chunk=%d kv_in_place=%d", t.c_str(), i.iq_chunk, int(i.kv_in_place));
+            std::snprintf(tier_keys, sizeof tier_keys, " tier=%s iq_chunk=%d kv_in_place=%d",
+                          t.c_str(), i.iq_chunk, int(i.kv_in_place));
         }
         std::fprintf(stderr, "INFO fast_prefill route=%s n=%d passes=%d lend_bytes=%llu free_before_call=%llu "
                      "free_after_call=%llu dll_ms=%.1f convert_ms=%.1f import_ms=%.1f warm_ms=%.1f reason=%s "
@@ -1520,15 +1575,82 @@ struct Engine::Impl {
     // rms_norm_batch (a thread's loads issued together): bitwise equal outputs, decode +1.7-1.8 %, default since
     // 2026-10-08 (GLM53FLASH-52). STRATA_GLM_RMS_BATCHLOAD=0 / switch rms_batchload off: the legacy rms_norm kernel
     bool rms_batchload = true;
-    bool prefill_dense_mmq = true, prefill_dense_mmq_validate = false;
+    int primary_dev = -1;
+    int cc_major = 0, cc_minor = 0;
+    K::NativeInt8TcProbe native_dense_tc{};
+    K::NativeInt8TcProbe native_grouped_tc{};
+    bool prefill_dense_mmq = false, prefill_dense_mmq_requested = true;
+    bool prefill_dense_mmq_validate = false, prefill_dense_mmq_validate_requested = false;
+    bool prefill_expert_mmq_effective = false, prefill_expert_mmq_requested = false;
     bool dense_prompt_scope = false;
     std::unique_ptr<PrefillDenseMmq> dense_mmq;
     std::unique_ptr<PrefillExpertMmq> expert_mmq;
+    void apply_prefill_dense_mmq(std::optional<bool> explicit_req, bool from_switch,
+                                 bool validate_req, bool log_always) {
+        PrefillDenseMmqEnv env;
+        if (!explicit_req.has_value()) env = lookup_prefill_dense_mmq_env();
+        PrefillMmqResolveInput in;
+        in.default_on = true;
+        in.explicit_request = explicit_req;
+        in.from_switch = from_switch;
+        in.env_value = env.value;
+        in.env_name = env.name;
+        in.validate_requested = validate_req;
+        in.cc_major = cc_major;
+        in.cc_minor = cc_minor;
+        const PrefillMmqResolution next = resolve_prefill_mmq(in);
+        const bool changed = log_always || next.effective != prefill_dense_mmq ||
+                             next.requested != prefill_dense_mmq_requested ||
+                             next.validate_effective != prefill_dense_mmq_validate;
+        prefill_dense_mmq = next.effective;
+        prefill_dense_mmq_requested = next.requested;
+        prefill_dense_mmq_validate_requested = validate_req;
+        prefill_dense_mmq_validate = next.validate_effective;
+        if (changed) {
+            if (next.source == PrefillMmqSource::Env && !next.env_name.empty()) {
+                std::fprintf(stderr,
+                             "INFO prefill_dense_mmq=%d requested=%d source=%s env=%s device=%d cc=%d.%d reason=%s\n",
+                             int(next.effective), int(next.requested), prefill_mmq_source_name(next.source),
+                             next.env_name.c_str(), primary_dev, cc_major, cc_minor, next.reason);
+            } else {
+                std::fprintf(stderr,
+                             "INFO prefill_dense_mmq=%d requested=%d source=%s device=%d cc=%d.%d reason=%s\n",
+                             int(next.effective), int(next.requested), prefill_mmq_source_name(next.source),
+                             primary_dev, cc_major, cc_minor, next.reason);
+            }
+        }
+    }
+    void apply_prefill_expert_mmq(bool req, bool from_switch, int contract, bool log_always) {
+        PrefillMmqResolveInput in;
+        in.default_on = false;
+        if (req || from_switch) in.explicit_request = req;
+        in.from_switch = from_switch;
+        in.cc_major = cc_major;
+        in.cc_minor = cc_minor;
+        if (contract == 1) {
+            in.extra_requirement_ok = native_grouped_tc.available;
+            in.extra_requirement_reason =
+                native_grouped_tc.env_disabled ? "env_off" : "native_grouped_tc_unavailable";
+        }
+        const PrefillMmqResolution next = resolve_prefill_mmq(in);
+        const bool changed = log_always || next.effective != prefill_expert_mmq_effective ||
+                             next.requested != prefill_expert_mmq_requested;
+        prefill_expert_mmq_effective = next.effective;
+        prefill_expert_mmq_requested = next.requested;
+        opt.prefill_expert_mmq = next.effective;
+        if (changed && (req || from_switch || next.effective)) {
+            std::fprintf(stderr,
+                         "INFO prefill_expert_mmq=%d requested=%d contract=%d source=%s device=%d cc=%d.%d reason=%s\n",
+                         int(next.effective), int(next.requested), next.effective ? contract : 0,
+                         prefill_mmq_source_name(next.source), primary_dev, cc_major, cc_minor, next.reason);
+        }
+    }
     bool dsa_lean = false;                                // opt-in dsa_attention_lean (no dead stores, 8-byte loads)
     // GLM53FLASH-100: default-on dsa_attention_v2 for all pass sizes (dsa_partial_v2_heads heads per partial block; bitwise
     // equal o_lat).  STRATA_GLM_DSA_PARTIAL_V2=1 / switch dsa_partial_v2; STRATA_GLM_DSA_PARTIAL_V2_HEADS=1|2|4 /
     // knob dsa_partial_v2_heads ("defaults" restores the value read at open).  Both recapture the decode graphs.
     bool dsa_partial_v2 = true;
+    bool dsa_partial_v2_quant = true;                     // SEIDAN_DSA_PARTIAL_V2_QUANT=0 rolls back quantized v2 only (FP16 v2 stays ON)
     int dsa_partial_v2_heads = 4, dsa_partial_v2_heads_default = 4;
     // the pass sizes it applies to: T >= min_t (STRATA_GLM_DSA_PARTIAL_V2_MIN_T / knob dsa_partial_v2_min_t, 1..2048;
     // 1 = all passes (default); 4 restores legacy for T = 1..3. v2 has 64 / heads blocks per T.)
@@ -1723,6 +1845,51 @@ struct Engine::Impl {
         bridge_reported = bridge_launches;
         std::fprintf(stderr, "glm engine: Build6 bridge_graph: bridge_graphs=%llu bridge_launches=%llu\n",
                      (unsigned long long) bridge_graphs, (unsigned long long) bridge_launches);
+    }
+    // Opt-in KDA pointer-state-keyed decode graphs (STRATA_GLM_KDA_GRAPH_KEYED=0|1, default OFF).
+    // When OFF, slot 0, legacy std::swap rollback, update_kda, and existing logging are unchanged.
+    bool kda_graph_keyed = false;
+    int kda_buf_count = 1;                                // 1: no MTP, 2: depth-1, 3: depth-2 (fixed at open)
+    int kda_slot = 0;                                     // engine-wide canonical KDA slot in [0, kda_buf_count)
+    uint64_t kda_graph_updates = 0;                       // SetParams node updates inside update_kda
+    uint64_t kda_keyed_captures = 0, kda_keyed_launches = 0, kda_keyed_reported = 0;
+    uint64_t count_live_execs(uint64_t* live_kda_out = nullptr) const noexcept {
+        uint64_t total = 0, kda_live = 0;
+        for (size_t il = 0; il < decode_graphs.size(); ++il) {
+            const bool cur_kda = il < L.size() && L[il].kda;
+            const bool next_kda = (il + 1) < L.size() && L[il + 1].kda;
+            for (const DecodeGraphs& g : decode_graphs[il]) {
+                for (const BoundGraph& b : g.prefix_slots) {
+                    if (b.seg.exec) { ++total; if (cur_kda) ++kda_live; }
+                }
+                if (g.experts.exec) ++total;
+                if (g.finish.exec) ++total;
+                for (const BoundGraph& b : g.bridge_slots) {
+                    if (b.seg.exec) { ++total; if (next_kda) ++kda_live; }
+                }
+            }
+        }
+        for (const auto& a : mtp_graph) for (const GraphSegment& g : a) if (g.exec) ++total;
+        for (const auto& a : mtp_prefix_graph) for (const GraphSegment& g : a) if (g.exec) ++total;
+        for (const GraphSegment& g : mtp_tail_graph) if (g.exec) ++total;
+        if (live_kda_out) *live_kda_out = kda_live;
+        return total;
+    }
+    void kda_keyed_report(bool force = false) noexcept {
+        if (!kda_graph_keyed) return;
+        if (!force && kda_keyed_launches == kda_keyed_reported) return;
+        kda_keyed_reported = kda_keyed_launches;
+        uint64_t live_kda = 0;
+        const uint64_t live_total = count_live_execs(&live_kda);
+        std::fprintf(stderr,
+                     "glm engine: kda_graph_keyed=1 kda_slot=%d kda_bufs=%d kda_graph_updates=%llu "
+                     "kda_captures=%llu kda_launches=%llu live_execs=%llu live_kda_execs=%llu\n",
+                     kda_slot, kda_buf_count,
+                     (unsigned long long) kda_graph_updates,
+                     (unsigned long long) kda_keyed_captures,
+                     (unsigned long long) kda_keyed_launches,
+                     (unsigned long long) live_total,
+                     (unsigned long long) live_kda);
     }
 
     // ---- Build 7c B7-3 (opt-in STRATA_GLM_TOKEN_PF=1|<layers>,<budget>, default OFF):
@@ -1948,7 +2115,7 @@ struct Engine::Impl {
                     }
                 } else {
                     K::native_gemm_quantize_q8_1(x, q8, n_in, T, s);
-                    K::native_gemm_q8_1(W.type, W.p, q8, y, n_in, n_out, T, s);
+                    K::native_gemm_q8_1_dispatch(W.type, W.p, q8, y, n_in, n_out, T, s, native_dense_tc.available);
                 }
                 reference.resize(size_t(T) * n_out);
                 ECK(cudaMemcpyAsync(reference.data(), y, reference.size()*sizeof(float), cudaMemcpyDeviceToHost, s));
@@ -1980,9 +2147,9 @@ struct Engine::Impl {
             }
             return true;
         }
-        if (T > 8 && K::native_gemm_supported(W.type)) {          // a prompt chunk: tensor-core GEMM (Task H)
+        if (T > 8 && K::native_gemm_supported(W.type)) {          // a prompt chunk: tensor-core GEMM or 8-col MMVQ
             K::native_gemm_quantize_q8_1(x, q8, n_in, T, s);
-            K::native_gemm_q8_1(W.type, W.p, q8, y, n_in, n_out, T, s);
+            K::native_gemm_q8_1_dispatch(W.type, W.p, q8, y, n_in, n_out, T, s, native_dense_tc.available);
             return true;
         }
         switch (W.type) {
@@ -2944,9 +3111,10 @@ struct Engine::Impl {
             if (split_sel) dsa_select_split(scores, pos, T, max_pools, dsa_select_chunk, sel_split_scratch, sel, nsel, s);
             else dsa_select(scores, pos, T, max_pools, sel, nsel, s);
         }
+        const bool use_v2 = dsa_partial_v2 && T >= dsa_partial_v2_min_t && (l.cache.latent_quant == 0 || dsa_partial_v2_quant);
         for (int q0 = 0; q0 < T; q0 += kAttnBatch) {
             const int nq = std::min(kAttnBatch, T - q0);
-            if (dsa_partial_v2 && T >= dsa_partial_v2_min_t)   // GLM53FLASH-84: the same arguments, plus the heads per block
+            if (use_v2)   // GLM53FLASH-84: the same arguments, plus the heads per block
                 dsa_attention_v2(l.cache, qabs + (size_t) q0 * kMlaHeads * kLatent, sel + (size_t) q0 * kSelCap, nsel + q0,
                                  olat + (size_t) q0 * kMlaHeads * kLatent, nq, 1.0f / 16.0f, work, dsa_partial_v2_heads, s);
             else
@@ -3045,6 +3213,7 @@ struct Engine::Impl {
             p.kernelParams = args;
             ECK(cudaGraphExecKernelNodeSetParams(seg.exec, kda.nodes[k], &p));
             ++graph_updates;
+            ++kda_graph_updates;
         }
         kda.state = l.kda_state;
         kda.snapshot = sn;
@@ -3142,12 +3311,26 @@ struct Engine::Impl {
     }
 
     bool decode_prefix(DecodeGraphs& g, Layer& l, int T, std::string& err) {
-        const bool rebuild = g.prefix.exec && (g.prefix_r != R || g.prefix_rn != Rn);
-        if (g.prefix.exec && !rebuild && l.kda && !update_kda(g.prefix, g.prefix_kda, l, T, err)) return false;
-        if (!run_graph(g.prefix, [&] { return decode_prefix_enqueue(&g.prefix_kda, l, R, Rn, T, err); }, err, rebuild))
+        const int key = kda_graph_keyed
+            ? kda_graph::segment_key(l.kda, kda_slot, snap, T, l.kda_side != nullptr)
+            : 0;
+        BoundGraph& bg = g.prefix_slots[(size_t) key];
+        const bool rebuild = bg.seg.exec && (bg.r != R || bg.rn != Rn);
+        const bool capture = !bg.seg.exec || rebuild;
+        if (!kda_graph_keyed && !capture && l.kda &&
+            !update_kda(bg.seg, g.prefix_kda, l, T, err)) return false;
+        KdaGraphState* kda_arg = kda_graph_keyed ? nullptr : &g.prefix_kda;
+        if (!run_graph(bg.seg, [&] { return decode_prefix_enqueue(kda_arg, l, R, Rn, T, err); }, err, rebuild)) {
+            bg.r = bg.rn = nullptr;
             return false;
-        g.prefix_r = R; g.prefix_rn = Rn;
-        kda_launched(g.prefix_kda, l, T);
+        }
+        bg.r = R; bg.rn = Rn;
+        if (!kda_graph_keyed) {
+            kda_launched(g.prefix_kda, l, T);
+        } else if (l.kda) {
+            if (capture) ++kda_keyed_captures;
+            ++kda_keyed_launches;
+        }
         return true;
     }
 
@@ -3206,14 +3389,28 @@ struct Engine::Impl {
     /// standalone path's two swaps leave it and the caller does not swap.  The next layer's KDA nodes are bridge_kda.
     /// A failure fails the pass, as the standalone segments' run_graph does (W244 M2: no fallback, no second enqueue).
     bool decode_bridge(DecodeGraphs& g, Layer& l, Layer& l_next, int T, std::string& err) {
-        const bool rebuild = g.bridge.exec && (g.bridge_r != R || g.bridge_rn != Rn);
-        const bool capture = !g.bridge.exec || rebuild;
-        if (!capture && l_next.kda && !update_kda(g.bridge, g.bridge_kda, l_next, T, err)) return false;
-        if (!run_graph(g.bridge, [&] {
-            return decode_finish_enqueue(l, R, Rn, T, err) && decode_prefix_enqueue(&g.bridge_kda, l_next, Rn, R, T, err);
-        }, err, rebuild)) return false;
-        g.bridge_r = R; g.bridge_rn = Rn;
-        kda_launched(g.bridge_kda, l_next, T);
+        const int key = kda_graph_keyed
+            ? kda_graph::segment_key(l_next.kda, kda_slot, snap, T, l_next.kda_side != nullptr)
+            : 0;
+        BoundGraph& bg = g.bridge_slots[(size_t) key];
+        const bool rebuild = bg.seg.exec && (bg.r != R || bg.rn != Rn);
+        const bool capture = !bg.seg.exec || rebuild;
+        if (!kda_graph_keyed && !capture && l_next.kda &&
+            !update_kda(bg.seg, g.bridge_kda, l_next, T, err)) return false;
+        KdaGraphState* kda_arg = kda_graph_keyed ? nullptr : &g.bridge_kda;
+        if (!run_graph(bg.seg, [&] {
+            return decode_finish_enqueue(l, R, Rn, T, err) && decode_prefix_enqueue(kda_arg, l_next, Rn, R, T, err);
+        }, err, rebuild)) {
+            bg.r = bg.rn = nullptr;
+            return false;
+        }
+        bg.r = R; bg.rn = Rn;
+        if (!kda_graph_keyed) {
+            kda_launched(g.bridge_kda, l_next, T);
+        } else if (l_next.kda) {
+            if (capture) ++kda_keyed_captures;
+            ++kda_keyed_launches;
+        }
         finish_h2d(l, T);
         if (capture) ++bridge_graphs;
         ++bridge_launches;
@@ -4075,15 +4272,15 @@ struct Engine::Impl {
         E.clamp = l.clamp_exp;
         if (!demand_stage) K::quantize_q8_1_rows(xn, T, kEmbd, xq, s);   // demand_stage: done in phase 2 (same xn -> xq)
         STRATA_TRANSFER_WORK(*this, strata_w_.use_attempt());
-        if ((opt.prefill_expert_mmq || (opt.prefill_auto > 0 && layer_group_active)) && T > kDecT) {
+        if ((prefill_expert_mmq_effective || (opt.prefill_auto > 0 && layer_group_active)) && T > kDecT) {
             if (!PrefillExpertMmq::supports(E)) { err="expert MMQ unsupported routed type/shape"; return false; }
             if (!expert_mmq) expert_mmq=std::make_unique<PrefillExpertMmq>();
             expert_mmq->run(E,h_bptr.data(),h_bstart.data(),U,bgrp_ptr,bgrp_start,bn_groups,
                 bent_tok,bent_dst,xq,grp_scratch,K::native_expert_scratch_bytes((int64_t)Tm*kExpertsUsed,kFfExpert),
                 parts,opt.prefill_auto > 0 ? 0 : opt.prefill_expert_mmq_contract,s);
         } else {
-            K::native_expert_grouped(E, bgrp_ptr, bgrp_start, bn_groups, bent_dst, bent_tok, kExperts, (int64_t) Tm * kExpertsUsed,
-                                 xq, grp_scratch, parts, s);
+            K::native_expert_grouped_dispatch(E, bgrp_ptr, bgrp_start, bn_groups, bent_dst, bent_tok, kExperts, (int64_t) Tm * kExpertsUsed,
+                                 xq, grp_scratch, parts, s, native_grouped_tc.available);
         }
         STRATA_TRANSFER_WORK(*this, strata_w_.use_returned());
         if (!demand_stage &&                              // demand_stage: enqueued in phase 2, before the expert call
@@ -4129,6 +4326,25 @@ struct Engine::Impl {
     /// side buffers written during the pass after that token become the state (pointer swap); MLA / DSA caches:
     /// positions >= pos are rewritten.
     void rollback_to(int kept, int T) {
+        if (kda_graph_keyed) {
+            if (kept >= 1 && kept < kda_buf_count) {
+                kda_slot = kda_graph::kda_next_slot_n(kda_slot, kept, kda_buf_count);
+                const auto& p = kda_graph::kPerm[(size_t) kda_slot];
+                for (Layer& l : L) {
+                    if (!l.kda) continue;
+                    l.kda_state = l.kda_buf[(size_t) p[0]];
+                    l.kda_side  = l.kda_buf[(size_t) p[1]];
+                    l.kda_side2 = l.kda_buf[(size_t) p[2]];
+                    for (int k = 0; k < 3; ++k) {
+                        l.hist[k]       = l.hist_buf[(size_t) p[0]][k];
+                        l.hist_side[k]  = l.hist_buf[(size_t) p[1]][k];
+                        l.hist_side2[k] = l.hist_buf[(size_t) p[2]][k];
+                    }
+                }
+            }
+            pos -= T - kept;
+            return;
+        }
         for (Layer& l : L) {
             if (!l.kda) continue;
             float*& side = kept == 1 ? l.kda_side : l.kda_side2;
@@ -4848,13 +5064,22 @@ struct Engine::Impl {
         m_logits = dalloc<float>(kVocab, err);
         mtp_scratch = dalloc<uint8_t>(mtp_moe_scratch_bytes(std::min(Tm, mtp_moe_rows)), err);
         depth2_on = opt.mtp_depth2 && Tm >= 3;
+        kda_buf_count = depth2_on ? 3 : 2;
         for (Layer& l : L) {
             if (!l.kda) continue;
             l.kda_side = dalloc<float>((size_t) kKdaHeads * kKdaDim * kKdaDim, err);
-            for (auto& hs : l.hist_side) hs = dalloc<float>((size_t) 3 * kKdaInner, err);
+            l.kda_buf[1] = l.kda_side;
+            for (int k = 0; k < 3; ++k) {
+                l.hist_side[k] = dalloc<float>((size_t) 3 * kKdaInner, err);
+                l.hist_buf[1][k] = l.hist_side[k];
+            }
             if (!depth2_on) continue;
             l.kda_side2 = dalloc<float>((size_t) kKdaHeads * kKdaDim * kKdaDim, err);
-            for (auto& hs : l.hist_side2) hs = dalloc<float>((size_t) 3 * kKdaInner, err);
+            l.kda_buf[2] = l.kda_side2;
+            for (int k = 0; k < 3; ++k) {
+                l.hist_side2[k] = dalloc<float>((size_t) 3 * kKdaInner, err);
+                l.hist_buf[2][k] = l.hist_side2[k];
+            }
         }
         if (!err.empty()) return false;
         has_mtp = true;
@@ -5657,6 +5882,7 @@ struct Engine::Impl {
         aged_lfu_report();    // W226 aged_lfu only (running totals, printed when they changed)
         el_report();          // W14 opt-in only (printed when it changed)
         bridge_report();      // W247 C3 opt-in only (running totals, printed when they changed)
+        kda_keyed_report();   // opt-in only (kda_slot / pointer roles are intentionally preserved across reset)
         tpf_report();         // Build 7c B7-3 opt-in only (running totals, printed when they changed)
         for(auto& b:bpf)if(b.staged_state.load()==3 && broken.empty())broken="staged expert copies failed (found at reset)";
         bool cuda_ok=true;
@@ -5827,6 +6053,7 @@ Engine::~Engine() {
     p_->ring_lend_report();
     p_->aged_lfu_report();                                // W229 H2: the last decode's aged_lfu totals (aged_lfu only)
     p_->bridge_report();                                  // W247 C3 opt-in only
+    p_->kda_keyed_report(true);                           // opt-in only (emitted before decode_graphs.clear())
     p_->tpf_report();                                     // Build 7c B7-3 opt-in only
     // Graph nodes retain pointers to device / pinned buffers and events. Drain their users, destroy execs first.
     for (cudaStream_t st : {p_->s, p_->xs, p_->ss, p_->cs, p_->ps}) if (st) cudaStreamSynchronize(st);
@@ -5911,7 +6138,9 @@ bool Engine::set_knob(const std::string& name, int v) {
 static bool set_knob_body(Engine::Impl& P, const std::string& name, int v) {
     if (name == "prefill_expert_mmq_contract") {
         if (P.opt.prefill_auto>0 || P.pos!=0 || P.needs_reset || v<0 || v>1) return false;
-        P.opt.prefill_expert_mmq_contract=v;return true;
+        P.opt.prefill_expert_mmq_contract = v;
+        P.apply_prefill_expert_mmq(P.prefill_expert_mmq_requested, true, v, false);
+        return true;
     }
     if (!P.copier) return false;                          // no staging in this engine
     P.stager_drain();                                     // the stager reads them per job
@@ -6115,6 +6344,11 @@ bool Engine::set_switch(const std::string& name, bool on) {
             P.clear_decode_graphs();                  // W247 C3: every segment incl. the bridge
         P.dsa_partial_v2 = on;
     }
+    else if (name == "dsa_partial_v2_quant") {            // rollback switch for quantized v2q only (FP16 v2 stays ON)
+        if (P.dsa_partial_v2_quant != on)
+            P.clear_decode_graphs();
+        P.dsa_partial_v2_quant = on;
+    }
     else if (name == "dsa_scores_compact") {
         if (P.opt.dsa_scores_compact != on)                // the prefix graphs hold the other kernel's nodes: recapture
             P.clear_decode_graphs();                  // W247 C3: every segment incl. the bridge
@@ -6127,10 +6361,12 @@ bool Engine::set_switch(const std::string& name, bool on) {
             else {if(on)P.bf16_exact_supported=bf16_gemv_exact_batch_supported();P.opt.bf16_gemv_exact_batch=on;}
         } catch(const std::exception&) {return false;}
     }
-    else if (name == "prefill_dense_mmq") P.prefill_dense_mmq = on;
+    else if (name == "prefill_dense_mmq") {
+        P.apply_prefill_dense_mmq(on, true, P.prefill_dense_mmq_validate_requested, false);
+    }
     else if (name == "prefill_expert_mmq") {
         if (P.opt.prefill_auto>0 || P.pos!=0 || P.needs_reset) return false;
-        P.opt.prefill_expert_mmq=on;
+        P.apply_prefill_expert_mmq(on, true, P.opt.prefill_expert_mmq_contract, false);
     }
     else if (name == "ids_copy") P.ids_copy = on;
     else if (name == "ids_doorbell") {                    // prompt chunks only (no graph holds the ids kernel)
@@ -6200,6 +6436,16 @@ bool Engine::token_pf() const noexcept { return p_ && p_->tpf_on() && p_->bytes_
 int Engine::token_pf_layers() const noexcept { return p_ && p_->tpf_on() && p_->bytes_on ? p_->tpf_cfg.layers : 0; }
 int Engine::token_pf_budget() const noexcept { return p_ && p_->tpf_on() && p_->bytes_on ? p_->tpf_cfg.budget : 0; }
 int Engine::dsa_partial_v2_min_t() const noexcept {return p_->dsa_partial_v2_min_t;}
+bool Engine::prefill_expert_mmq() const noexcept { return p_ && p_->prefill_expert_mmq_effective; }
+int Engine::prefill_expert_mmq_contract() const noexcept {
+    return p_ && p_->prefill_expert_mmq_effective ? p_->opt.prefill_expert_mmq_contract : 0;
+}
+bool Engine::prefill_expert_output_changes() const noexcept {
+    if (!p_) return false;
+    if (p_->prefill_expert_mmq_effective) return true;
+    return p_->opt.prefill_auto > 0 && p_->auto_mmq_ready && p_->layer_group == 4 &&
+           (p_->ring != nullptr || p_->ring_lend);
+}
 
 void Engine::stop_transfer_diagnostics() noexcept {
     if (p_->diag) p_->diag->explicit_stop();
@@ -6220,6 +6466,7 @@ bool Engine::open(const Model& model, const EngineOptions& opt, std::string& err
     }
     p_->open_called = true;
     token_pf::Config tpf_req;                             // Build 7c B7-3: validated below before any CUDA call
+    bool kda_graph_keyed_req = false;                     // validated below before any CUDA call, settled once at open
     {   // KV cache quantization (opt-in, default fp16): the option, else STRATA_GLM_KV_CACHE_QUANT; refused before CUDA
         int mode = 0;
         if (!kvq::resolve(opt.kv_cache_quant, opt.kv_cache_quant_explicit,
@@ -6254,6 +6501,12 @@ bool Engine::open(const Model& model, const EngineOptions& opt, std::string& err
         // W247 build 6b C3: STRATA_GLM_BRIDGE_GRAPH=0|1, refused here before any CUDA call (applied with the graphs)
         if (const char* v = sparsion::getenv_prefixed("STRATA_GLM_BRIDGE_GRAPH"); v && *v && mtp_async::parse_01(v) < 0) {
             err = "STRATA_GLM_BRIDGE_GRAPH must be 0 or 1";
+            return false;
+        }
+        // Opt-in KDA pointer-state-keyed decode graphs (default OFF; invalid values refused before any CUDA call)
+        if (!kda_graph::parse_kda_graph_keyed_env(
+                sparsion::getenv_prefixed("STRATA_GLM_KDA_GRAPH_KEYED"), kda_graph_keyed_req)) {
+            err = "STRATA_GLM_KDA_GRAPH_KEYED must be 0 or 1";
             return false;
         }
         // Build 7a B7-1: STRATA_GLM_ELASTIC_FINE=0|1, refused here before any CUDA call (applied in el_setup)
@@ -6449,6 +6702,48 @@ bool Engine::open(const Model& model, const EngineOptions& opt, std::string& err
         if (dev < 0) dev = 0;
     }
     ECK(cudaSetDevice(dev));
+    {
+        cudaDeviceProp primary_props{};
+        ECK(cudaGetDeviceProperties(&primary_props, dev));
+        P.primary_dev = dev;
+        P.cc_major = primary_props.major;
+        P.cc_minor = primary_props.minor;
+        try {
+            P.native_dense_tc = K::native_dense_tensor_core_probe(dev);
+            P.native_grouped_tc = K::native_grouped_tensor_core_probe(dev);
+        } catch (const std::exception& e) {
+            err = std::string("native INT8 TC admission: ") + e.what();
+            return false;
+        }
+        if (P.native_dense_tc.env_name != nullptr && *P.native_dense_tc.env_name) {
+            std::fprintf(stderr,
+                         "INFO native_dense_tc=%d binaryVersion=%d ptxVersion=%d device=%d cc=%d.%d reason=%s env=%s\n",
+                         int(P.native_dense_tc.available), P.native_dense_tc.binary_version,
+                         P.native_dense_tc.ptx_version, dev, P.cc_major, P.cc_minor, P.native_dense_tc.reason,
+                         P.native_dense_tc.env_name);
+        } else {
+            std::fprintf(stderr,
+                         "INFO native_dense_tc=%d binaryVersion=%d ptxVersion=%d device=%d cc=%d.%d reason=%s\n",
+                         int(P.native_dense_tc.available), P.native_dense_tc.binary_version,
+                         P.native_dense_tc.ptx_version, dev, P.cc_major, P.cc_minor, P.native_dense_tc.reason);
+        }
+        if (P.native_grouped_tc.env_name != nullptr && *P.native_grouped_tc.env_name) {
+            std::fprintf(stderr,
+                         "INFO native_grouped_tc=%d binaryVersion=%d ptxVersion=%d device=%d cc=%d.%d reason=%s env=%s\n",
+                         int(P.native_grouped_tc.available), P.native_grouped_tc.binary_version,
+                         P.native_grouped_tc.ptx_version, dev, P.cc_major, P.cc_minor, P.native_grouped_tc.reason,
+                         P.native_grouped_tc.env_name);
+        } else {
+            std::fprintf(stderr,
+                         "INFO native_grouped_tc=%d binaryVersion=%d ptxVersion=%d device=%d cc=%d.%d reason=%s\n",
+                         int(P.native_grouped_tc.available), P.native_grouped_tc.binary_version,
+                         P.native_grouped_tc.ptx_version, dev, P.cc_major, P.cc_minor, P.native_grouped_tc.reason);
+        }
+        const char* val_env = sparsion::getenv_prefixed("STRATA_GLM_PREFILL_DENSE_MMQ_VALIDATE");
+        const bool validate_req = val_env != nullptr && std::atoi(val_env) != 0;
+        P.apply_prefill_dense_mmq(opt.prefill_dense_mmq, false, validate_req, true);
+        P.apply_prefill_expert_mmq(opt.prefill_expert_mmq, false, opt.prefill_expert_mmq_contract, true);
+    }
     try {
         if(opt.mla_head_exact_batch)P.head_exact_supported=q8_0_head_gemv_exact_batch_supported();
         if(opt.bf16_gemv_exact_batch)P.bf16_exact_supported=bf16_gemv_exact_batch_supported();
@@ -6497,7 +6792,11 @@ bool Engine::open(const Model& model, const EngineOptions& opt, std::string& err
         l.clamp_shexp = (float) hp.swiglu_clamp_shexp[(size_t) il];
         if (l.kda) {
             l.kda_state = P.dalloc<float>((size_t) kKdaHeads * kKdaDim * kKdaDim, err);
-            for (auto& h : l.hist) h = P.dalloc<float>((size_t) 3 * kKdaInner, err);
+            l.kda_buf[0] = l.kda_state;
+            for (int k = 0; k < 3; ++k) {
+                l.hist[k] = P.dalloc<float>((size_t) 3 * kKdaInner, err);
+                l.hist_buf[0][k] = l.hist[k];
+            }
         } else {
             l.cache.cap = opt.context;
             l.cache.raw_cap = P.raw_layout.capacity;
@@ -6659,6 +6958,8 @@ bool Engine::open(const Model& model, const EngineOptions& opt, std::string& err
     if (const char* v = sparsion::getenv_prefixed("STRATA_GLM_RMS_BATCHLOAD")) P.rms_batchload = std::atoi(v) != 0;
     if (const char* v = sparsion::getenv_prefixed("STRATA_GLM_DSA_LEAN")) P.dsa_lean = std::atoi(v) != 0;
     if (const char* v = sparsion::getenv_prefixed("STRATA_GLM_DSA_PARTIAL_V2")) P.dsa_partial_v2 = std::atoi(v) != 0;   // GLM53FLASH-84
+    if (const char* v = sparsion::getenv_prefixed("STRATA_GLM_DSA_PARTIAL_V2_QUANT"); v && *v)
+        P.dsa_partial_v2_quant = std::atoi(v) != 0;
     if (const char* v = sparsion::getenv_prefixed("STRATA_GLM_DSA_PARTIAL_V2_HEADS")) {
         const int heads = std::atoi(v);
         if (!dsa_attention_v2_heads_ok(heads)) { err = "STRATA_GLM_DSA_PARTIAL_V2_HEADS must be 1, 2 or 4"; return false; }
@@ -6723,9 +7024,17 @@ bool Engine::open(const Model& model, const EngineOptions& opt, std::string& err
                          "combine=%d\n", P.small_router ? 1 : 0, P.small_kda && P.kda_regstate ? 1 : 0,
                          flag("STRATA_GLM_SMALL_ARGMAX") ? 1 : 0, P.small_combine && opt.rank_combine ? 1 : 0);
     }
-    if (P.dsa_partial_v2)
-        std::fprintf(stderr, "glm engine: dsa_partial_v2=1 (dsa_attn_partial_v2_kernel, %d heads per block, passes of T >= %d)\n",
-                     P.dsa_partial_v2_heads, P.dsa_partial_v2_min_t);
+    if (P.dsa_partial_v2) {
+        if (P.kvq_mode == 0)
+            std::fprintf(stderr, "glm engine: dsa_partial_v2=1 (dsa_attn_partial_v2_kernel, %d heads per block, passes of T >= %d)\n",
+                         P.dsa_partial_v2_heads, P.dsa_partial_v2_min_t);
+        else if (P.dsa_partial_v2_quant)
+            std::fprintf(stderr, "glm engine: dsa_partial_v2=1 (dsa_attn_partial_v2_q_kernel<%s>, %d heads per block, passes of T >= %d)\n",
+                         kvq::name(P.kvq_mode), P.dsa_partial_v2_heads, P.dsa_partial_v2_min_t);
+        else
+            std::fprintf(stderr, "glm engine: dsa_partial_v2=1 (dsa_partial_v2_quant=0: %s uses 1-head dsa_attn_partial_q_kernel)\n",
+                         kvq::name(P.kvq_mode));
+    }
     if (opt.rank_combine) {
         // Immutable rank is fully initialized by its upload on s. dalloc's default-stream
         // memset would be an unordered second writer against this nonblocking stream.
@@ -7014,8 +7323,6 @@ bool Engine::open(const Model& model, const EngineOptions& opt, std::string& err
     P.ids_copy = sparsion::getenv_prefixed("STRATA_GLM_IDS_COPY") != nullptr;
     if (const char* v = sparsion::getenv_prefixed("STRATA_GLM_IDS_POLL")) P.ids_poll = std::clamp(std::atoi(v), 0, 3);   // D1
     if (const char* v = sparsion::getenv_prefixed("STRATA_GLM_POLL_US")) P.poll_us = std::clamp(std::atoi(v), 1, 100000);
-    if (const char* v = sparsion::getenv_prefixed("STRATA_GLM_PREFILL_DENSE_MMQ")) P.prefill_dense_mmq = std::atoi(v) != 0;
-    if (const char* v = sparsion::getenv_prefixed("STRATA_GLM_PREFILL_DENSE_MMQ_VALIDATE")) P.prefill_dense_mmq_validate = std::atoi(v) != 0;
     if (const char* v = sparsion::getenv_prefixed("STRATA_GLM_IDS_DOORBELL")) P.ids_doorbell = std::atoi(v) != 0;   // default on; explicit 0 restores the event path
     if (const char* v = sparsion::getenv_prefixed("STRATA_GLM_IDS_DOORBELL_VERIFY")) P.ids_doorbell_verify = std::atoi(v) != 0;
     if (const char* v = sparsion::getenv_prefixed("STRATA_GLM_IDS_DOORBELL_MS")) P.ids_doorbell_ms = std::clamp(std::atoi(v), 0, 600000);
@@ -7122,6 +7429,11 @@ bool Engine::open(const Model& model, const EngineOptions& opt, std::string& err
         if (!P.open_mtp(n_main, err)) return false;
         P.startup.nextn_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - nextn_start).count();
     }
+    P.kda_graph_keyed = kda_graph::effective_kda_graph_keyed(kda_graph_keyed_req, opt.graphs);
+    if (P.kda_graph_keyed) {
+        std::fprintf(stderr, "glm engine: kda_graph_keyed=1 (canonical %d-slot KDA decode graph keying, kda_bufs=%d)\n",
+                     kda_graph::kSlots, P.kda_buf_count);
+    }
     // B-1 stage 1: the group prompt's residual ring, G faces of Tm rows, allocated before the expert cache's fill so
     // cudaMemGetInfo already accounts for the allocated ring. A configuration that cannot use the path (no arena, CPU
     // experts, a decode-sized max_batch, the no-prefetch ablation, fewer expert slots than one layer's lease needs)
@@ -7130,8 +7442,7 @@ bool Engine::open(const Model& model, const EngineOptions& opt, std::string& err
     // (prefill_group() reports the effective G).
     const int requested_group=opt.prefill_auto>0 ? 4 : opt.prefill_group;
     if(opt.prefill_auto>0) {
-        cudaDeviceProp properties{};ECK(cudaGetDeviceProperties(&properties,dev));
-        P.auto_mmq_ready=properties.major==12 && properties.minor==0;
+        P.auto_mmq_ready = PrefillDenseMmq::supports_cc(P.cc_major, P.cc_minor);
         for(int il=0;il<n_main && P.auto_mmq_ready;++il)if(P.L[size_t(il)].moe) {
             const auto* gate=model.expert_role(il,Role::gate);
             const auto* down=model.expert_role(il,Role::down);
@@ -7409,19 +7720,19 @@ bool Engine::import_prefix(const PrefixImage& image, std::string& err) {
     // read and cleared here, so every other import (files, callers) keeps the finiteness scan
     const bool check_finite = !P.import_skip_finite;
     P.import_skip_finite = false;
-    const bool allow_kv_in_place = P.import_allow_kv_in_place;
-    P.import_allow_kv_in_place = false;
+    const int allow_kv_in_place_quant = P.import_kv_in_place_quant;
+    P.import_kv_in_place_quant = -1;
     return guarded(*p_,err,[&]() -> bool {
         P.reset_sequence(false);
         if(P.unusable(err) || P.needs_reset){if(err.empty())err="engine needs reset";return false;}
         bool ignored_nextn=false;
         const bool kv_in_place = image.get("kv_in_place") == "1";
-        if (kv_in_place && !allow_kv_in_place) {
+        if (kv_in_place && allow_kv_in_place_quant < 0) {
             err = "prefix import: kv_in_place image is only accepted from an in-flight fast prefill call";
             return false;
         }
-        if (kv_in_place && P.kvq_mode != 0) {
-            err = "prefix import: kv_in_place image requires fp16 KV cache (kv_cache_quant is active)";
+        if (kv_in_place && !fast_kv_in_place_import_quant_matches(allow_kv_in_place_quant, P.kvq_mode)) {
+            err = "prefix import: kv_in_place image quant mode does not match engine kv_cache_quant";
             return false;
         }
         const int64_t n = kv_in_place
@@ -7689,11 +8000,12 @@ bool Engine::fast_prefill_run(const int32_t* ids, int n, const ImageEmbeddings* 
     if (plan.kv_in_place && !allow_kv_in_place) return finish(false, "refused", "kv_in_place_unsupported", "");
     std::array<PrefixKvLayer, kFastKvInPlaceLayers> kv_layers{};
     PrefixKvInPlace kv_in_place_arg{};
+    int sent_kv_in_place_quant = -1;
     if (plan.kv_in_place) {
         size_t idx = 0;
         const int64_t need_cap = int64_t(fast_align_up(uint64_t(n), 4));
         auto push_layer = [&](int32_t layer_id, const DsaCache& c) -> bool {
-            if (idx >= kFastKvInPlaceLayers || !c.latent || !c.pooled || c.cap < need_cap || c.latent_quant != 0 ||
+            if (idx >= kFastKvInPlaceLayers || !c.latent || !c.pooled || c.cap < need_cap || c.latent_quant != P.kvq_mode ||
                 (reinterpret_cast<uintptr_t>(c.latent) % kFastAlign) != 0 ||
                 (reinterpret_cast<uintptr_t>(c.pooled) % kFastAlign) != 0) {
                 return false;
@@ -7707,11 +8019,10 @@ bool Engine::fast_prefill_run(const int32_t* ids, int n, const ImageEmbeddings* 
         }
         if (!P.has_mtp || !push_layer(kPrefixNextN, P.mtp.cache) || idx != kFastKvInPlaceLayers)
             return finish(false, "refused", "kv_in_place_layout", "fast prefill: expected 12 MLA layers (11 trunk + NextN) for kv_in_place");
-        kv_in_place_arg.struct_size = uint32_t(sizeof(PrefixKvInPlace));
-        kv_in_place_arg.version = kFastKvInPlaceVersion;
-        kv_in_place_arg.layer_count = kFastKvInPlaceLayers;
-        kv_in_place_arg.reserved = 0;
-        kv_in_place_arg.layers = kv_layers.data();
+        kv_in_place_arg = fast_make_kv_in_place_arg(P.kvq_mode, kv_layers.data());
+        if (kv_in_place_arg.struct_size != sizeof(PrefixKvInPlace))
+            return finish(false, "refused", "kv_in_place_unsupported", "fast prefill: unsupported kv_cache_quant mode for kv_in_place");
+        sent_kv_in_place_quant = P.kvq_mode;
     }
     info.passes = int(plan.passes.size());
     info.iq_chunk = plan.iq_chunk;
@@ -7853,10 +8164,10 @@ bool Engine::fast_prefill_run(const int32_t* ids, int n, const ImageEmbeddings* 
     const auto t_imp = Clock::now();
     // W239 Part 3 bit 1: this import only skips the second finiteness scan, when the sink verified every element
     P.import_skip_finite = (P.fast_opt_mask & kFastOptSkipFinite) && sink_verified_finite;
-    P.import_allow_kv_in_place = info.kv_in_place;
+    P.import_kv_in_place_quant = info.kv_in_place ? sent_kv_in_place_quant : -1;
     const bool imported = import_prefix(img, ierr);
     P.import_skip_finite = false;
-    P.import_allow_kv_in_place = false;
+    P.import_kv_in_place_quant = -1;
     info.import_ms = ms_since(t_imp);
     if (!imported) {
         // import_prefix's guarded() set needs_reset; position 0 hides any row it wrote (reset_sequence: E:4363-4365)
@@ -8017,7 +8328,7 @@ bool Engine::prefill_impl(const int32_t* tokens,int n,const ImageEmbeddings* ima
     // B-1: the layers outer, prefill_group chunks inner, the residual in the VRAM ring.  Same admission as the
     // older host-residual port, except: byte cache is supported, images / vision wait for stage 4.  The old port is checked
     // second, so a prompt the group path refuses (a tail of <= kDecT tokens, an image prompt) still reaches it.
-    // W46-G4CROSS: a prompt that would end past absolute position 131072 (which prefill_layer_major_group refuses)
+    // W46-G4CROSS: a prompt that would end past kLayerMajorPositionLimit (262144, which prefill_layer_major_group refuses)
     // takes the chunk-major loop below instead of failing; the test is group_prefill_gate (prefill_gate.hpp).
     GroupPrefillGateInputs gate_in;
     gate_in.requested=P.opt.prefill_group!=0 || (P.opt.prefill_auto>0 && prefill_auto_decision(size_t(n),images!=nullptr).enabled);
@@ -8041,7 +8352,8 @@ bool Engine::prefill_impl(const int32_t* tokens,int n,const ImageEmbeddings* ima
         std::fprintf(stderr,"glm engine: W8-VRAM ring lend refused for this prompt; chunk-major path\n");
     }
     if(P.opt.layer_major_prefill && n>P.Tm && P.batch_prefetch_fits() && P.opt.lru_cache &&
-       P.opt.cpu_threads==0 && P.Tm>=64 && P.Tm<=2048 && (tail==0 || tail>Impl::kDecT)) {
+       P.opt.cpu_threads==0 && P.Tm>=64 && P.Tm<=2048 && (tail==0 || tail>Impl::kDecT) &&
+       legacy_layer_major_position_fits(P.pos, n)) {
         if(!prefill_layer_major(tokens,n,logits,stats,err,stop,progress))return false;
         if(!P.state_hash_final(err))return false;
         return true;
@@ -8081,7 +8393,7 @@ bool Engine::prefill_layer_major(const int32_t* tokens,int n,std::vector<float>&
     const uint64_t nextn_capacity=nextn_rows ? uint64_t(std::max(nextn_rows,P.m_hemb.capacity()))*sizeof(float) : 0;
     // reserve temporarily retains the old allocation while obtaining the full new capacity.
     const uint64_t nextn_allocation=nextn_rows>P.m_hemb.capacity() ? uint64_t(nextn_rows)*sizeof(float) : 0;
-    if(P.pos<0 || P.pos>131072 || n>131072-P.pos) {err="layer-major absolute position exceeds131072";return false;}
+    if(!legacy_layer_major_position_fits(P.pos, n)) {err="layer-major absolute position exceeds 131072";return false;}
     if(bytes+image_bytes+metadata+nextn_capacity>P.opt.prompt_host_budget) {err="layer-major prompt exceeds host storage budget";return false;}
     for(int i=0;i<n;++i)if(tokens[i]<0||tokens[i]>=kVocab){err="glm engine: token out of range";return false;}
 #ifdef _WIN32
@@ -8289,7 +8601,7 @@ bool Engine::prefill_layer_major_group(const int32_t* tokens,int n,std::vector<f
     Impl& P=*p_;
     const int Tm=P.Tm,G=P.layer_group;
     const size_t face=size_t(Tm)*kHc*kEmbd;              // floats per ring face (a chunk's residual, Tm rows)
-    if(G<1 || !P.ring || n<1 || !tokens || P.pos<0 || P.pos>131072 || n>131072-P.pos) {
+    if(G<1 || !P.ring || n<1 || !tokens || !layer_major_position_fits(P.pos, n)) {
         err="glm engine: layer-major group prompt is not admissible";return false;
     }
     for(int i=0;i<n;++i)if(tokens[i]<0||tokens[i]>=kVocab){err="glm engine: token out of range";return false;}

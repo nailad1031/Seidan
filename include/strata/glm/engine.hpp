@@ -221,6 +221,9 @@ struct EngineOptions {
     /// thread); Engine::fast_prefill then reads a text prompt from position 0 with it.  OFF: open loads, allocates,
     /// starts and prints nothing for it.  Needs the byte cache with an arena (include/strata/glm/fast_prefill_types.hpp).
     FastPrefillOptions fast_prefill;
+    /// Prompt-only GGML Dense MMQ override (requires sm_120). nullopt preserves env
+    /// (SEIDAN_/SPARSION_/STRATA_GLM_PREFILL_DENSE_MMQ) or default ON; on non-sm_120 GPUs ON resolves to OFF.
+    std::optional<bool> prefill_dense_mmq;
 };
 
 /// Projector rows indexed within a complete prompt, in increasing order.
@@ -455,6 +458,9 @@ public:
     int token_pf_layers() const noexcept;                 // Build 7c B7-3: target MoE layer count from L3 (0 when OFF)
     int token_pf_budget() const noexcept;                 // Build 7c B7-3: max prefetches per decode round (0 when OFF)
     int dsa_partial_v2_min_t() const noexcept;
+    bool prefill_expert_mmq() const noexcept;
+    int prefill_expert_mmq_contract() const noexcept;
+    bool prefill_expert_output_changes() const noexcept;
 
 private:
     bool forward_body(const int32_t* tokens, int T, std::vector<float>& logits, StepStats* stats, std::string& err);

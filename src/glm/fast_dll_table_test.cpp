@@ -18,6 +18,7 @@
 //   (8) GLMNEXT-85 Option B1: p2_prefix_run_borrowed_img_v1 is optional (absent: loads, nullptr; present: wired; without
 //       the v2 pair: not usable), the PrefixImageRows mirror, fast_image_rows_f32 and fast_image_rows_check.
 #include "fast_prefill_dll.hpp"
+#include "strata/glm/fast_prefill_plan.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -579,6 +580,226 @@ void kv_in_place() {
           "kv_in_place symbol names");
 }
 
+// (11) Quantized kv_in_place ABI v2 pure arg builder, optional caps negotiation, and import quant guard
+uint32_t f_kv_caps_0x7() { return 0x7u; }
+uint32_t f_kv_caps_0x3() { return 0x3u; }
+uint32_t f_kv_caps_0x6() { return 0x6u; }
+uint32_t f_kv_caps_0x0() { return 0x0u; }
+uint32_t f_kv_caps_0x8() { return 0x8u; }
+uint32_t f_kv_caps_all() { return 0xFFFFFFFFu; }
+
+FakeDll kvip_v3_dll() {
+    FakeDll d = v2_dll();
+    d.exports[kFastSymHasKvInPlace] = sym(&f_has_kv_in_place_1);
+    d.exports[kFastSymRunV3] = sym(&f_run_v3);
+    d.exports[kFastSymRunImgV2] = sym(&f_run_img_v2);
+    return d;
+}
+
+void kv_in_place_quant_abi_and_caps() {
+    // Pure builder: mode 0 (fp16) must be byte-for-byte identical to v1 (24 B), and v2 must never encode quant=0
+    {
+        PrefixKvLayer layers[kFastKvInPlaceLayers]{};
+        for (uint32_t i = 0; i < kFastKvInPlaceLayers; ++i) {
+            layers[i].layer = int32_t(i);
+            layers[i].cap = 4096;
+        }
+        PrefixKvInPlace ref_v1{};
+        ref_v1.struct_size = uint32_t(sizeof(PrefixKvInPlace));
+        ref_v1.version = kFastKvInPlaceVersion;
+        ref_v1.layer_count = kFastKvInPlaceLayers;
+        ref_v1.reserved = 0u;
+        ref_v1.layers = layers;
+
+        const PrefixKvInPlace got_fp16 = fast_make_kv_in_place_arg(kvq::kFp16, layers);
+        static_assert(sizeof(PrefixKvInPlace) == 24, "PrefixKvInPlace size must stay 24 B");
+        check(std::memcmp(&got_fp16, &ref_v1, sizeof(PrefixKvInPlace)) == 0,
+              "fast_make_kv_in_place_arg(fp16) must be 24-byte identical to v1");
+        check(got_fp16.struct_size == 24u && got_fp16.version == 1u && got_fp16.layer_count == 12u &&
+                  got_fp16.reserved == 0u && got_fp16.layers == layers,
+              "fp16 arg fields");
+
+        const PrefixKvInPlace got_q8 = fast_make_kv_in_place_arg(kvq::kQ8, layers);
+        check(got_q8.struct_size == 24u && got_q8.version == 2u && got_q8.layer_count == 12u &&
+                  got_q8.reserved == 0x00022001u && got_q8.layers == layers,
+              "q8 arg fields (version=2, reserved=0x00022001)");
+
+        const PrefixKvInPlace got_q4 = fast_make_kv_in_place_arg(kvq::kQ4, layers);
+        check(got_q4.struct_size == 24u && got_q4.version == 2u && got_q4.layer_count == 12u &&
+                  got_q4.reserved == 0x00012002u && got_q4.layers == layers,
+              "q4 arg fields (version=2, reserved=0x00012002)");
+
+        int uq = -1;
+        uint32_t urb = 0;
+        check(fast_kv_in_place_unpack_v2(got_q8.reserved, uq, urb) && uq == kvq::kQ8 &&
+                  urb == uint32_t(kvq::row_bytes(kvq::kQ8)),
+              "unpack q8 reserved");
+        check(fast_kv_in_place_unpack_v2(got_q4.reserved, uq, urb) && uq == kvq::kQ4 &&
+                  urb == uint32_t(kvq::row_bytes(kvq::kQ4)),
+              "unpack q4 reserved");
+        check(fast_kv_in_place_pack_v2(kvq::kFp16) == 0u, "pack_v2 rejects fp16 (quant=0)");
+        check(!fast_kv_in_place_unpack_v2(0u | (1024u << 8), uq, urb), "unpack_v2 rejects quant=0");
+        check(!fast_kv_in_place_unpack_v2(0x01022001u, uq, urb), "unpack_v2 rejects non-zero top 8 bits");
+        check(!fast_kv_in_place_unpack_v2(1u | (1024u << 8), uq, urb), "unpack_v2 rejects mismatched q8 row_bytes");
+        check(!fast_kv_in_place_unpack_v2(2u | (544u << 8), uq, urb), "unpack_v2 rejects mismatched q4 row_bytes");
+        check(!fast_kv_in_place_unpack_v2(3u | (288u << 8), uq, urb), "unpack_v2 rejects unknown quant");
+
+        const PrefixKvInPlace bad_neg = fast_make_kv_in_place_arg(-1, layers);
+        const PrefixKvInPlace bad_hi = fast_make_kv_in_place_arg(3, layers);
+        check(bad_neg.struct_size == 0u && bad_neg.version == 0u && bad_neg.layers == nullptr,
+              "invalid negative mode returns zeroed struct");
+        check(bad_hi.struct_size == 0u && bad_hi.version == 0u && bad_hi.layers == nullptr,
+              "invalid high mode returns zeroed struct");
+    }
+
+    // Fake loader caps negotiation
+    std::string err;
+    FastPrefillApi a;
+    check(std::string(kFastSymKvInPlaceCaps) == "p2_prefix_kv_in_place_caps", "caps symbol name");
+    check(kFastKvCapFp16 == 1u && kFastKvCapQ8 == 2u && kFastKvCapQ4 == 4u && kFastKvCapKnownMask == 7u,
+          "caps bitmask constants");
+
+    // (a) No caps export: open succeeds, fp16 allowed, Q8/Q4 denied
+    {
+        FakeDll d = kvip_v3_dll();
+        check(fast_dll_open(d.loader(), "x.dll", kSha, 2, a, err), "no caps export opens cleanly: " + err);
+        check(a.has_kv_in_place() && !a.has_kv_in_place_caps_export && a.kv_in_place_caps == 0u &&
+                  fast_dll_kv_in_place_caps(a) == 0u,
+              "no caps export state");
+        check(a.supports_kv_in_place_quant(kvq::kFp16) && !a.supports_kv_in_place_quant(kvq::kQ8) &&
+                  !a.supports_kv_in_place_quant(kvq::kQ4) && !a.supports_kv_in_place_quant(3) &&
+                  !a.supports_kv_in_place_quant(-1),
+              "no caps export: fp16 allowed, q8/q4 denied");
+    }
+    // (b) caps == 0x7: fp16, q8, q4 all allowed
+    {
+        FakeDll d = kvip_v3_dll();
+        d.exports[kFastSymKvInPlaceCaps] = sym(&f_kv_caps_0x7);
+        check(fast_dll_open(d.loader(), "x.dll", kSha, 2, a, err), "caps=0x7 opens: " + err);
+        check(a.has_kv_in_place_caps_export && a.kv_in_place_caps == 0x7u && fast_dll_kv_in_place_caps(a) == 0x7u,
+              "caps=0x7 recorded");
+        check(a.supports_kv_in_place_quant(kvq::kFp16) && a.supports_kv_in_place_quant(kvq::kQ8) &&
+                  a.supports_kv_in_place_quant(kvq::kQ4) && !a.supports_kv_in_place_quant(3),
+              "caps=0x7 supports fp16/q8/q4 only");
+    }
+    // (c) caps == 0x3: fp16 + q8 allowed, q4 denied
+    {
+        FakeDll d = kvip_v3_dll();
+        d.exports[kFastSymKvInPlaceCaps] = sym(&f_kv_caps_0x3);
+        check(fast_dll_open(d.loader(), "x.dll", kSha, 2, a, err), "caps=0x3 opens: " + err);
+        check(a.supports_kv_in_place_quant(kvq::kFp16) && a.supports_kv_in_place_quant(kvq::kQ8) &&
+                  !a.supports_kv_in_place_quant(kvq::kQ4),
+              "caps=0x3 denies q4");
+    }
+    // (d) caps == 0x6 (bit 0 absent): fp16 MUST stay allowed (caps never gates fp16)
+    {
+        FakeDll d = kvip_v3_dll();
+        d.exports[kFastSymKvInPlaceCaps] = sym(&f_kv_caps_0x6);
+        check(fast_dll_open(d.loader(), "x.dll", kSha, 2, a, err), "caps=0x6 opens: " + err);
+        check(a.supports_kv_in_place_quant(kvq::kFp16) && a.supports_kv_in_place_quant(kvq::kQ8) &&
+                  a.supports_kv_in_place_quant(kvq::kQ4),
+              "caps=0x6 (bit 0 missing) keeps fp16 allowed and enables q8/q4");
+    }
+    // (e) caps == 0x0: fp16 still allowed, q8/q4 denied
+    {
+        FakeDll d = kvip_v3_dll();
+        d.exports[kFastSymKvInPlaceCaps] = sym(&f_kv_caps_0x0);
+        check(fast_dll_open(d.loader(), "x.dll", kSha, 2, a, err), "caps=0x0 opens: " + err);
+        check(a.supports_kv_in_place_quant(kvq::kFp16) && !a.supports_kv_in_place_quant(kvq::kQ8) &&
+                  !a.supports_kv_in_place_quant(kvq::kQ4),
+              "caps=0x0 keeps fp16 allowed, denies q8/q4");
+    }
+    // (f) caps == 0xFFFFFFFF: fp16/q8/q4 allowed, unknown bits (>= 3) ignored
+    {
+        FakeDll d = kvip_v3_dll();
+        d.exports[kFastSymKvInPlaceCaps] = sym(&f_kv_caps_all);
+        check(fast_dll_open(d.loader(), "x.dll", kSha, 2, a, err), "caps=0xFFFFFFFF opens: " + err);
+        check(a.supports_kv_in_place_quant(kvq::kFp16) && a.supports_kv_in_place_quant(kvq::kQ8) &&
+                  a.supports_kv_in_place_quant(kvq::kQ4) && !a.supports_kv_in_place_quant(3) &&
+                  !a.supports_kv_in_place_quant(4) && !a.supports_kv_in_place_quant(31),
+              "caps=0xFFFFFFFF allows fp16/q8/q4 and ignores unknown bits");
+    }
+    // (g) caps == 0x8 (only unknown bit 3): fp16 still allowed, q8/q4/3 denied
+    {
+        FakeDll d = kvip_v3_dll();
+        d.exports[kFastSymKvInPlaceCaps] = sym(&f_kv_caps_0x8);
+        check(fast_dll_open(d.loader(), "x.dll", kSha, 2, a, err), "caps=0x8 opens: " + err);
+        check(a.supports_kv_in_place_quant(kvq::kFp16) && !a.supports_kv_in_place_quant(kvq::kQ8) &&
+                  !a.supports_kv_in_place_quant(kvq::kQ4) && !a.supports_kv_in_place_quant(3),
+              "caps=0x8 ignores unknown bit 3");
+    }
+    // (h) has_kv_in_place() == false with caps == 0x7: ALL modes denied
+    {
+        FakeDll d = v2_dll();
+        d.exports[kFastSymHasKvInPlace] = sym(&f_has_kv_in_place_0);
+        d.exports[kFastSymRunV3] = sym(&f_run_v3);
+        d.exports[kFastSymRunImgV2] = sym(&f_run_img_v2);
+        d.exports[kFastSymKvInPlaceCaps] = sym(&f_kv_caps_0x7);
+        check(fast_dll_open(d.loader(), "x.dll", kSha, 2, a, err), "has_kv_in_place==0 with caps=0x7 opens: " + err);
+        check(!a.has_kv_in_place() && a.kv_in_place_caps == 0u && fast_dll_kv_in_place_caps(a) == 0u &&
+                  !a.supports_kv_in_place_quant(kvq::kFp16) && !a.supports_kv_in_place_quant(kvq::kQ8) &&
+                  !a.supports_kv_in_place_quant(kvq::kQ4),
+              "has_kv_in_place==0 denies all modes even when caps export returns 0x7");
+
+        // Direct struct guard check even if kv_in_place_caps were populated manually
+        a.kv_in_place_caps = 0x7u;
+        check(!a.supports_kv_in_place_quant(kvq::kFp16) && !a.supports_kv_in_place_quant(kvq::kQ8) &&
+                  !a.supports_kv_in_place_quant(kvq::kQ4),
+              "supports_kv_in_place_quant always requires has_kv_in_place()");
+    }
+    // (i) Import quant guard helper
+    {
+        check(!fast_kv_in_place_import_quant_matches(-1, kvq::kFp16) &&
+                  !fast_kv_in_place_import_quant_matches(-1, kvq::kQ8) &&
+                  !fast_kv_in_place_import_quant_matches(-1, kvq::kQ4),
+              "disarmed import guard rejects all kv_in_place images");
+        check(fast_kv_in_place_import_quant_matches(kvq::kFp16, kvq::kFp16) &&
+                  !fast_kv_in_place_import_quant_matches(kvq::kFp16, kvq::kQ8) &&
+                  !fast_kv_in_place_import_quant_matches(kvq::kFp16, kvq::kQ4),
+              "armed fp16 accepts only fp16");
+        check(fast_kv_in_place_import_quant_matches(kvq::kQ8, kvq::kQ8) &&
+                  !fast_kv_in_place_import_quant_matches(kvq::kQ8, kvq::kFp16) &&
+                  !fast_kv_in_place_import_quant_matches(kvq::kQ8, kvq::kQ4),
+              "armed q8 accepts only q8");
+        check(fast_kv_in_place_import_quant_matches(kvq::kQ4, kvq::kQ4) &&
+                  !fast_kv_in_place_import_quant_matches(kvq::kQ4, kvq::kFp16) &&
+                  !fast_kv_in_place_import_quant_matches(kvq::kQ4, kvq::kQ8),
+              "armed q4 accepts only q4");
+        check(!fast_kv_in_place_import_quant_matches(3, 3), "invalid quant mode rejected by import guard");
+    }
+    // (j) Kill switch parser (SEIDAN_FASTPF_KV_IN_PLACE_QUANT / STRATA_GLM_FASTPF_KV_IN_PLACE_QUANT)
+    {
+        using fastpf::KvInPlaceQuantPolicy;
+        check(fastpf::parse_kv_in_place_quant_env(nullptr) == KvInPlaceQuantPolicy::Fp16Only, "unset -> Fp16Only");
+        check(fastpf::parse_kv_in_place_quant_env("") == KvInPlaceQuantPolicy::Fp16Only, "empty -> Fp16Only");
+        check(fastpf::parse_kv_in_place_quant_env("fp16") == KvInPlaceQuantPolicy::Fp16Only, "'fp16' -> Fp16Only");
+        check(fastpf::parse_kv_in_place_quant_env("q8") == KvInPlaceQuantPolicy::Fp16AndQ8, "'q8' -> Fp16AndQ8");
+        check(fastpf::parse_kv_in_place_quant_env("all") == KvInPlaceQuantPolicy::All, "'all' -> All");
+        for (const char* bad : {"Q8", "q4", "invalid", "FP16", "ALL"}) {
+            const KvInPlaceQuantPolicy pol = fastpf::parse_kv_in_place_quant_env(bad);
+            check(pol == KvInPlaceQuantPolicy::Invalid, std::string("invalid kill switch rejected: ") + bad);
+            check(fastpf::kv_in_place_quant_policy_allows(pol, kvq::kFp16) &&
+                      !fastpf::kv_in_place_quant_policy_allows(pol, kvq::kQ8) &&
+                      !fastpf::kv_in_place_quant_policy_allows(pol, kvq::kQ4),
+                  std::string("invalid kill switch fails closed to fp16 only: ") + bad);
+        }
+        check(fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16Only, kvq::kFp16) &&
+                  !fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16Only, kvq::kQ8) &&
+                  !fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16Only, kvq::kQ4),
+              "Fp16Only allows fp16 only");
+        check(fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16AndQ8, kvq::kFp16) &&
+                  fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16AndQ8, kvq::kQ8) &&
+                  !fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16AndQ8, kvq::kQ4),
+              "Fp16AndQ8 allows fp16 + q8");
+        check(fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::All, kvq::kFp16) &&
+                  fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::All, kvq::kQ8) &&
+                  fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::All, kvq::kQ4) &&
+                  !fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::All, 3),
+              "All allows fp16 + q8 + q4 only");
+    }
+    std::printf("kv_in_place_quant_abi_and_caps: v1/v2 24B builder, caps negotiation, import guard, kill switch OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -587,6 +808,7 @@ int main() {
         img_v1();                  // GLMNEXT-85 Option B1
         chunk_iq();                // Phase 2A/2B
         kv_in_place();             // R7.4 Phase 2C
+        kv_in_place_quant_abi_and_caps();
         codes();                   // GLMNEXT-83 WP2
         worker();
         emit_trampoline();

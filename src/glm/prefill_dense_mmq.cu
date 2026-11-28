@@ -27,7 +27,7 @@ PrefillDenseMmq::PrefillDenseMmq() {
     check(cudaGetDevice(&device));
     cudaDeviceProp p{};
     check(cudaGetDeviceProperties(&p, device));
-    if (p.major != 12 || p.minor != 0) throw std::runtime_error("dense MMQ requires sm_120");
+    if (!supports_cc(p.major, p.minor)) throw std::runtime_error("dense MMQ requires sm_120");
     ctx_ = new ggml_backend_cuda_context(device);
 }
 PrefillDenseMmq::~PrefillDenseMmq() {

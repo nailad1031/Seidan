@@ -755,6 +755,88 @@ void section_lowmem_and_chunk_iq(const std::string& vectors, const std::string& 
                       " B) <= weights region (" + std::to_string(t.second.weights) + " B)");
         }
     }
+
+    // 5.9. SEIDAN_FASTPF_KV_IN_PLACE_QUANT kill switch parser (default fp16-only, fail-closed on invalid)
+    {
+        check(parse_kv_in_place_quant_env(nullptr) == KvInPlaceQuantPolicy::Fp16Only,
+              "kv_in_place_quant unset -> Fp16Only");
+        check(parse_kv_in_place_quant_env("") == KvInPlaceQuantPolicy::Fp16Only,
+              "kv_in_place_quant empty -> Fp16Only");
+        check(parse_kv_in_place_quant_env("fp16") == KvInPlaceQuantPolicy::Fp16Only,
+              "kv_in_place_quant 'fp16' -> Fp16Only");
+        check(parse_kv_in_place_quant_env("q8") == KvInPlaceQuantPolicy::Fp16AndQ8,
+              "kv_in_place_quant 'q8' -> Fp16AndQ8");
+        check(parse_kv_in_place_quant_env("all") == KvInPlaceQuantPolicy::All,
+              "kv_in_place_quant 'all' -> All");
+        for (const char* bad : {"Q8", "q4", "invalid", "FP16", "ALL", "fp16 ", " all", "1", "0"}) {
+            const KvInPlaceQuantPolicy pol = parse_kv_in_place_quant_env(bad);
+            check(pol == KvInPlaceQuantPolicy::Invalid,
+                  std::string("kv_in_place_quant rejects invalid token: ") + bad);
+            check(kv_in_place_quant_policy_allows(pol, 0) &&
+                      !kv_in_place_quant_policy_allows(pol, 1) &&
+                      !kv_in_place_quant_policy_allows(pol, 2) &&
+                      !kv_in_place_quant_policy_allows(pol, 3) &&
+                      !kv_in_place_quant_policy_allows(pol, -1),
+                  std::string("kv_in_place_quant invalid token fails closed to fp16 only: ") + bad);
+        }
+        check(kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16Only, 0) &&
+                  !kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16Only, 1) &&
+                  !kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16Only, 2),
+              "Fp16Only allows only mode 0");
+        check(kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16AndQ8, 0) &&
+                  kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16AndQ8, 1) &&
+                  !kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16AndQ8, 2),
+              "Fp16AndQ8 allows modes 0 and 1 only");
+        check(kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::All, 0) &&
+                  kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::All, 1) &&
+                  kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::All, 2) &&
+                  !kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::All, 3) &&
+                  !kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::All, -1),
+              "All allows modes 0, 1, 2 only");
+
+        // Verify SEIDAN_ -> STRATA_GLM_ alias resolution
+        auto set_env = [](const char* k, const char* v) {
+#ifdef _WIN32
+            _putenv_s(k, v ? v : "");
+#else
+            if (v && *v) setenv(k, v, 1);
+            else unsetenv(k);
+#endif
+        };
+        const char* prev_s = std::getenv("SEIDAN_FASTPF_KV_IN_PLACE_QUANT");
+        const char* prev_l = std::getenv("STRATA_GLM_FASTPF_KV_IN_PLACE_QUANT");
+        const std::string saved_s = prev_s ? prev_s : "";
+        const std::string saved_l = prev_l ? prev_l : "";
+        set_env("SEIDAN_FASTPF_KV_IN_PLACE_QUANT", "");
+        set_env("STRATA_GLM_FASTPF_KV_IN_PLACE_QUANT", "");
+        check(env_kv_in_place_quant_policy() == KvInPlaceQuantPolicy::Fp16Only &&
+                  env_kv_in_place_quant_allowed(0) && !env_kv_in_place_quant_allowed(1) &&
+                  !env_kv_in_place_quant_allowed(2),
+              "env unset defaults to fp16 only");
+        set_env("STRATA_GLM_FASTPF_KV_IN_PLACE_QUANT", "q8");
+        const char* resolved_name = nullptr;
+        const char* resolved_val = env_kv_in_place_quant_raw(&resolved_name);
+        check(resolved_val && std::strcmp(resolved_val, "q8") == 0 &&
+                  resolved_name && std::strcmp(resolved_name, "STRATA_GLM_FASTPF_KV_IN_PLACE_QUANT") == 0 &&
+                  env_kv_in_place_quant_policy() == KvInPlaceQuantPolicy::Fp16AndQ8 &&
+                  env_kv_in_place_quant_allowed(1) && !env_kv_in_place_quant_allowed(2),
+              "STRATA_GLM_ alias fallback works when SEIDAN_ is unset");
+        set_env("SEIDAN_FASTPF_KV_IN_PLACE_QUANT", "all");
+        resolved_val = env_kv_in_place_quant_raw(&resolved_name);
+        check(resolved_val && std::strcmp(resolved_val, "all") == 0 &&
+                  resolved_name && std::strcmp(resolved_name, "SEIDAN_FASTPF_KV_IN_PLACE_QUANT") == 0 &&
+                  env_kv_in_place_quant_policy() == KvInPlaceQuantPolicy::All &&
+                  env_kv_in_place_quant_allowed(2),
+              "SEIDAN_ takes precedence over STRATA_GLM_");
+        check(sanitize_kv_in_place_quant_env_for_log("bad\nsecond\r\tline") == "bad_second__line",
+              "sanitize replaces CR/LF/TAB to keep stderr warning single-line");
+        check(sanitize_kv_in_place_quant_env_for_log(nullptr).empty(),
+              "sanitize handles null");
+        check(sanitize_kv_in_place_quant_env_for_log(std::string(80, 'x').c_str()) == std::string(64, 'x') + "...",
+              "sanitize bounds oversized values");
+        set_env("SEIDAN_FASTPF_KV_IN_PLACE_QUANT", saved_s.c_str());
+        set_env("STRATA_GLM_FASTPF_KV_IN_PLACE_QUANT", saved_l.c_str());
+    }
     (void) vectors;
     (void) tmp;
 }

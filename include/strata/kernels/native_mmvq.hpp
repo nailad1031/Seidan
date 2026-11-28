@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::kernels {
 
@@ -113,10 +115,107 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 // sm_120 prefill GEMM (Q6_K=14 / Q8_0=8; also IQ3_S=21, IQ2_S=22,
 // IQ4_XS=23 for individual expert matrices). Same unpadded Q8_1 and
 // token-major FP32 output as MMVQ; 1 <= T <= 64*65535. No allocation/sync.
-// T<64 dispatches to the original MMVQ using these already quantized rows.
+// T<64 or non-sm_120 dispatches to the original 8-column MMVQ using these
+// already quantized rows.
+struct NativeInt8TcEnv {
+    bool disabled = false;       // true only when explicitly disabled (OFF direction only)
+    const char* name = nullptr;  // matched environment variable name when disabled
+};
+
+// Pure parser for diagnostic disable switch (OFF direction only; ON values never force TC on).
+inline bool native_int8_tc_env_forces_off(const char* value) noexcept {
+    return value != nullptr && *value != '\0' && std::atoi(value) == 0;
+}
+
+// Single environment reader following SEIDAN_ > SPARSION_ > STRATA_GLM_ precedence.
+inline NativeInt8TcEnv read_native_int8_tc_env() noexcept {
+    static constexpr const char* kNames[] = {
+        "SEIDAN_NATIVE_INT8_TC",
+        "SPARSION_NATIVE_INT8_TC",
+        "STRATA_GLM_NATIVE_INT8_TC",
+    };
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    for (const char* name : kNames) {
+        if (const char* v = std::getenv(name)) {
+            const bool off = native_int8_tc_env_forces_off(v);
+            return {off, off ? name : nullptr};
+        }
+    }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+    return {false, nullptr};
+}
+
+struct NativeInt8TcProbe {
+    bool available = false;
+    bool hardware_ok = false;
+    bool image_ok = false;
+    bool env_disabled = false;
+    int device = -1;
+    int cc_major = 0;
+    int cc_minor = 0;
+    int binary_version = 0;
+    int ptx_version = 0;
+    const char* reason = "unknown";
+    const char* env_name = nullptr;
+};
+
+// Pure host admission resolver shared by dense and grouped native INT8 Tensor Core probes.
+inline NativeInt8TcProbe resolve_native_int8_tc(int device, int cc_major, int cc_minor,
+                                                bool attr_ok, int binary_version, int ptx_version,
+                                                bool env_disabled, const char* env_name = nullptr) noexcept {
+    NativeInt8TcProbe r;
+    r.device = device;
+    r.cc_major = cc_major;
+    r.cc_minor = cc_minor;
+    r.hardware_ok = cc_major >= 12;
+    r.binary_version = attr_ok ? binary_version : 0;
+    r.ptx_version = attr_ok ? ptx_version : 0;
+    r.image_ok = r.hardware_ok && attr_ok && binary_version >= 120 && ptx_version >= 120;
+    r.env_disabled = env_disabled;
+    r.env_name = env_disabled ? env_name : nullptr;
+    if (env_disabled) {
+        r.available = false;
+        r.reason = "env_off";
+    } else if (!r.hardware_ok) {
+        r.available = false;
+        r.reason = "requires_sm_120";
+    } else if (!r.image_ok) {
+        r.available = false;
+        r.reason = "image_unavailable";
+    } else {
+        r.available = true;
+        r.reason = "enabled";
+    }
+    return r;
+}
+
+inline bool native_gemm_use_tensor_core(int64_t nt, bool tc_available) noexcept {
+    return nt >= 64 && tc_available;
+}
+
+struct NativeMmvqChunk {
+    int64_t col_offset = 0;
+    int64_t q8_block_offset = 0;
+    int64_t y_offset = 0;
+    int ncols = 0;
+};
+
+inline NativeMmvqChunk native_gemm_mmvq_chunk(int64_t col_offset, int64_t n_in, int64_t n_out, int64_t nt) noexcept {
+    return {col_offset, col_offset * (n_in / 32), col_offset * n_out, int(std::min<int64_t>(8, nt - col_offset))};
+}
+
 bool native_gemm_supported(int ggml_type) noexcept;
 std::size_t native_gemm_q8_1_bytes(int64_t n_in, int64_t T);
 void native_gemm_quantize_q8_1(const float* x, void* x_q8_1, int64_t n_in, int64_t T, void* stream);
+NativeInt8TcProbe native_dense_tensor_core_probe(int device = -1);
+void native_gemm_q8_1_dispatch(int type, const void* W, const void* x_q8_1, float* y,
+                               int64_t n_in, int64_t n_out, int64_t T, void* stream,
+                               bool allow_tensor_core);
 void native_gemm_q8_1(int type, const void* W, const void* x_q8_1, float* y,
                      int64_t n_in, int64_t n_out, int64_t T, void* stream);
 

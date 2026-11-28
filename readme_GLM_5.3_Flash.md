@@ -27,7 +27,7 @@ This document summarizes reference throughput and latency measurements for **GLM
 - **Simulated 24 GB / 16 GB VRAM Configurations (Sections 5–8)**:
   - Measured via `2_start_server.bat` on an RTX 5090 (32 GB) by pre-reserving excess VRAM (`8,192 MiB` for 24 GB / `16,384 MiB` for 16 GB) in a separate process while disabling automatic engine VRAM fill (`--fill-5090 -1`). Because compute, VRAM bandwidth, and PCIe 5.0 x16 remain RTX 5090 class, treat Sections 5–8 as reference ceilings for 24 GB / 16 GB GPUs (see Sections 3–4 for real-card analytical estimates).
 - **Legend**:
-  - `TTFT`: Time to First Token (seconds). All 24 GB / 16 GB tables (Sections 5–8) are **3-run averages** on Seidan v0.1.0 with 100% Fast Prefill execution on all cold prompts (16K / 32K / 128K) and exact prefix reuse on follow-ups.
+  - `TTFT`: Time to First Token (seconds). RTX 5090 (32 GB) tables (Sections 1–2) are measured on **Seidan v0.2.0** (`UD-IQ3_XXS`: 3-run average / `UD-IQ2_XXS`: 2-run average), and 24 GB / 16 GB tables (Sections 5–8) are **3-run averages** on Seidan v0.1.0, all with 100% Fast Prefill execution on cold prompts (16K / 32K / 128K) and exact prefix reuse on follow-ups.
 
 ---
 
@@ -41,21 +41,21 @@ This document summarizes reference throughput and latency measurements for **GLM
 
 | Case | TTFT | Prefill (t/s) | Decode (t/s) |
 |---|---:|---:|---:|
-| Japanese (16K) | 10.58 s | 940.9 | 60.4 |
-| Japanese (32K) | 14.49 s | 1,702.7 | 68.8 |
-| Japanese (32K follow-up) | 2.48 s | 181.5 | 66.6 |
-| Japanese (128K) | 43.15 s | 2,334.0 | 63.6 |
-| Japanese (128K follow-up) | 2.57 s | 238.5 | 64.7 |
+| Japanese (16K) | 12.10 s *(warm 9.88 s)* | 870.0 *(warm 1,004.4)* | 61.9 |
+| Japanese (32K) | 13.92 s | 1,770.5 | 70.7 |
+| Japanese (32K follow-up) | 2.60 s | 173.4 | 67.5 |
+| Japanese (128K) | 42.60 s | 2,364.1 | 70.3 |
+| Japanese (128K follow-up) | 2.68 s | 228.4 | 68.0 |
 
 ### `UD-IQ2_XXS` (2-run average / Fast Prefill ON)
 
 | Case | TTFT | Prefill (t/s) | Decode (t/s) |
 |---|---:|---:|---:|
-| Japanese (16K) | 12.37 s | 854.8 | 83.3 |
-| Japanese (32K) | 13.38 s | 1,843.8 | 92.8 |
-| Japanese (32K follow-up) | 1.78 s | 253.7 | 88.0 |
-| Japanese (128K) | 40.80 s | 2,468.2 | 85.7 |
-| Japanese (128K follow-up) | 1.95 s | 316.6 | 85.4 |
+| Japanese (16K) | 11.23 s | 925.4 | 85.4 |
+| Japanese (32K) | 12.87 s | 1,915.2 | 92.7 |
+| Japanese (32K follow-up) | 1.78 s | 254.0 | 88.1 |
+| Japanese (128K) | 40.29 s | 2,500.2 | 89.8 |
+| Japanese (128K follow-up) | 1.96 s | 315.4 | 83.7 |
 
 ---
 
@@ -69,21 +69,21 @@ This document summarizes reference throughput and latency measurements for **GLM
 
 | Case | TTFT | Prefill (t/s) | Decode (t/s) |
 |---|---:|---:|---:|
-| Japanese (16K) | 13.63 s *(warm 11.33 s)* | 768.0 *(warm 879.5)* | 25.9 |
-| Japanese (32K) | 15.40 s | 1,602.4 | 28.0 |
-| Japanese (32K follow-up) | 2.46 s | 183.1 | 26.1 |
-| Japanese (128K) | 43.91 s | 2,293.9 | 27.1 |
-| Japanese (128K follow-up) | 2.58 s | 238.5 | 25.3 |
+| Japanese (16K) | 12.34 s *(warm 10.45 s)* | 838.8 *(warm 950.2)* | 26.8 |
+| Japanese (32K) | 14.48 s | 1,702.1 | 29.1 |
+| Japanese (32K follow-up) | 2.36 s | 191.3 | 27.4 |
+| Japanese (128K) | 42.19 s | 2,387.1 | 29.1 |
+| Japanese (128K follow-up) | 2.42 s | 254.5 | 27.0 |
 
 ### `UD-IQ2_XXS` (2-run average / Fast Prefill ON)
 
 | Case | TTFT | Prefill (t/s) | Decode (t/s) |
 |---|---:|---:|---:|
-| Japanese (16K) | 12.51 s | 837.2 | 38.3 |
-| Japanese (32K) | 13.51 s | 1,825.6 | 41.1 |
-| Japanese (32K follow-up) | 1.75 s | 258.3 | 39.1 |
-| Japanese (128K) | 40.55 s | 2,483.5 | 40.5 |
-| Japanese (128K follow-up) | 1.91 s | 324.5 | 38.3 |
+| Japanese (16K) | 11.00 s | 931.2 | 38.0 |
+| Japanese (32K) | 12.91 s | 1,909.6 | 41.7 |
+| Japanese (32K follow-up) | 1.74 s | 259.8 | 39.8 |
+| Japanese (128K) | 39.20 s | 2,568.8 | 39.0 |
+| Japanese (128K follow-up) | 1.91 s | 324.1 | 38.2 |
 
 ---
 

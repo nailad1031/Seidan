@@ -47,6 +47,7 @@ Primary GPU VRAM + Secondary V100 Tier + System RAM Streaming · OpenAI &amp; An
 - **Fast Cold Start & Multi-Slot Host-RAM Prefix Cache**:
   - `SEIDAN_COLD_OVERLAP=1` overlaps arena reading, host pinning, and V100 H2D staging to cut cold boot time by **~42%** (`88.8s → 51.5s`, 100% bitwise identical).
   - `--prefix-cache-ram-gib 16` caches turn-boundary KV/KDA states in host RAM for **~2.45x** rollback and multi-chat switching with exact token parity.
+  - Opt-in `--prefix-cache-auto-pin 1` (default OFF) also pins **shared prefixes** (a common system prompt / tool definitions across conversations and sub-agents): the second request with the same prefix splits its prefill at the shared boundary, keeps that state in a protected part of the RAM budget (`--prefix-cache-pin-gib`, default `min(25%, 8 GiB)`), and later conversations prefill only their own suffix. `--prefix-cache-report 1` adds the cache counters to `DONE`, `/metrics` and `/v1/status`; `POST /v1/prefix_cache/clear` (`{"scope": "all"|"pins"|"turns"}`) empties it. The cache lives in the engine process only and is empty after an engine restart.
 - **Automatic Multi-GPU Coordination**:
   - Automatically detects **Primary GPU + Secondary Tesla V100** (or **Tesla V100 × 2** as Primary + Secondary) and allocates expert capacity across the secondary GPU (`--v100-experts -1`).
 - **OpenAI & Anthropic Compatible Headless API**:
@@ -106,6 +107,8 @@ cd Seidan
 
 Seidan uses the `SEIDAN_*` prefix for runtime configuration and diagnostics (legacy `SPARSION_*`, `STRATA_GLM_*`, and `STRATA_*` names remain supported as fallbacks):
 
+> **Note (`2_start_server.bat` vs direct `seidan-serve`):** When launching via `2_start_server.bat` (`scripts/launcher.py`), settings in `config/user_settings.json` and the generated `config/runtime-active.json` (CLI flags and `env` block) take precedence over shell environment variables. Shell `SEIDAN_*` overrides apply directly when invoking `seidan-serve` / `serve.server` manually without launcher-generated overrides (except `SEIDAN_API_KEY` and `SEIDAN_METRICS_JSONL`, which are always honored).
+
 | Variable | Description |
 |---|---|
 | `SEIDAN_API_KEY` | Optional API key required on `/v1/*` endpoints (`Authorization: Bearer ...` or `x-api-key`) |
@@ -120,10 +123,14 @@ Seidan uses the `SEIDAN_*` prefix for runtime configuration and diagnostics (leg
 | `SEIDAN_MTP_TRACE` | Enable MTP speculative decoding acceptance trace (`1`) |
 | `SEIDAN_FAST_PREFILL_VISION_PREFIX` | Enable Hybrid Vision Prefix Fast Prefill (`1`/`0`, CLI `--fast-prefill-vision-prefix` takes precedence) |
 | `SEIDAN_FAST_PREFILL_VISION_FULL` | Enable Full-Prompt Vision Fast Prefill via DLL `_img_v1`/`_img_v2` (`1`/`0`, CLI `--fast-prefill-vision-full` takes precedence) |
-| `SEIDAN_FASTPF_KV_IN_PLACE` | Opt-in (`1`) direct Fast Prefill KV write into Engine FP16 MLA buffers (auto-disabled when `--kv-cache-quant q8\|q4` is active) |
+| `SEIDAN_FASTPF_KV_IN_PLACE` | Direct Fast Prefill KV write into Engine FP16 MLA buffers (`1`/`0`; auto-enabled by `launcher.py` for FP16, auto-disabled when `--kv-cache-quant q8\|q4` is active) |
 | `SEIDAN_COLD_OVERLAP` | Enable overlapped cold-start arena read & V100 staging (`1`/`0`, ~42% faster boot) |
 | `SEIDAN_KV_CACHE_QUANT` | Opt-in MLA latent KV cache quantization (`fp16` default, `q8`, or `q4`; CLI `--kv-cache-quant` takes precedence) |
 | `SEIDAN_PREFIX_CACHE_RAM_GIB` | Host-RAM multi-slot prefix cache budget in GiB (`0`–`128`; CLI `--prefix-cache-ram-gib` takes precedence) |
+| `SEIDAN_PREFIX_CACHE_AUTO_PIN` | Opt-in shared-prefix auto-pin (`1`/`0`, default `0`; needs a RAM budget > 0, ignored with a warning otherwise; CLI `--prefix-cache-auto-pin` takes precedence) |
+| `SEIDAN_PREFIX_CACHE_PIN_*` | Auto-pin tuning (`_GIB`, `_MAX`, `_MIN_TOKENS`, `_MAX_SUFFIX`, `_ALIGN`, `_SNAP_WINDOW`, `_FIRST`, `_FIRST_MIN_SUFFIX`, `_HISTORY`, `_PROBATION`, `_HALF_LIFE`); read only when auto-pin is on, CLI `--prefix-cache-pin-*` takes precedence |
+| `SEIDAN_PREFIX_CACHE_REPORT` | Prefix cache counters in `DONE` / `/metrics` / `/v1/status` (`1`/`0`, default = the auto-pin value) |
+| `SEIDAN_PREFIX_CACHE_EVICT` | Turn-entry eviction order: `lru` (default) or `lineage` (older ancestors of a conversation first) |
 | `SEIDAN_FAST_PREFILL_DEVICE` | Optional CUDA device index override for Fast Prefill DLL (`sm_80/86/89/120`) |
 
 ---

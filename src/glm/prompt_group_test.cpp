@@ -79,9 +79,9 @@ int main() {
 
         // --- the plan is the chunk-major loop, for every combination that matters ----------
         const int sizes[] = {1, 2, 3, 63, 64, 65, 100, 2047, 2048, 2049, 2052, 4096, 4097, 6144, 9216, 10240,
-                             12288, 16384, 16385, 20480, 65536, 65537, 131072};
+                             12288, 16384, 16385, 20480, 65536, 65537, 131072, 131073, 200000, 262104, 262144};
         for (int n : sizes)
-            for (int Tm : {1, 4, 64, 100, 2048, 4096}) {
+            for (int Tm : {1, 4, 64, 100, 256, 512, 2048, 4096}) {
                 for (int G : {1, 2, 3, 4, 8}) {
                     const auto want = chunk_major_spans(n, Tm), got = group_spans(n, Tm, G);
                     if (want != got) throw std::runtime_error("group spans differ from chunk-major at n=" +

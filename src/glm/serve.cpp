@@ -4,8 +4,11 @@
 #include "strata/glm/engine.hpp"
 #include "strata/glm/kv_quant.hpp"                        // KV cache quantization: kvq::parse / name (header only)
 #include "strata/glm/prefix_cache.hpp"                    // GLMNEXT-32 Phase 1: multi-slot host-RAM prefix cache (opt-in)
+#include "strata/glm/prefix_pin_planner.hpp"              // GLMNEXT-32 Phase 2: shared-prefix auto-pin (opt-in, header only)
+#include "prefix_cache_report.hpp"                        // GLMNEXT-32 Phase 2: the stdout lines (header only)
 #include "strata/glm/expert_alloc.hpp"                    // Build 7b: TwoSpeedConfig / parse_two_speed_env (header only)
 #include "strata/glm/token_pf_plan.hpp"                   // Build 7c B7-3: token_pf::Config / parse_env (header only)
+#include "strata/glm/kda_graph_plan.hpp"                  // Opt-in KDA pointer-state-keyed decode graphs (header only)
 #include "strata/glm/v100_tier.hpp"
 #include "serve_protocol.hpp"
 #include "mtp_async_plan.hpp"                            // W234: the env value parsers (header only)
@@ -49,6 +52,15 @@ struct Options : serve::FastServeCli {                  // GLMNEXT-83 WP5a: the 
     bool mtp = true;
     bool prompt_end_reuse = false;
     double prefix_cache_ram_gib = -1.0;                   // GLMNEXT-32 Phase 1: 0..128 GiB (-1: env SEIDAN_PREFIX_CACHE_RAM_GIB or 0 = OFF)
+    // GLMNEXT-32 Phase 2 (opt-in, all default OFF / unchanged): -1 / empty = omitted (the env, then the default)
+    int prefix_cache_auto_pin = -1, prefix_cache_report = -1, prefix_cache_evict = -1;   // evict: 0 lru / 1 lineage
+    std::string pin_gib;                                  // --prefix-cache-pin-gib auto|X
+    int pin_max = -1, pin_min_tokens = -1, pin_max_suffix = -1, pin_align = -1, pin_snap_window = -1, pin_first = -1,
+        pin_first_min_suffix = -1, pin_history = -1, pin_probation = -1, pin_half_life = -1;
+    std::vector<int32_t> pin_boundary;                    // --prefix-cache-pin-boundary-ids (empty: the eog ids)
+    std::string pin_cli_flag;                             // the first --prefix-cache-pin-* on the command line
+    bool auto_pin = false, cache_report = false, evict_lineage = false;   // resolved by options()
+    uint64_t pin_budget = 0;                              // P in bytes (auto-pin only)
     bool mtp_sampling = true;
     bool image_mtp = false;                               // GLMNEXT-52: MTP for image requests (opt-in)
     bool image_prefix_reuse = false;                      // W27-IMGPREFIX2: prefix reuse for image requests (opt-in)
@@ -104,6 +116,35 @@ const char* env_or(const char* name, const char* fallback) { const char* v = spa
 void set_env(const char* name, const char* value) {
     sparsion::set_env_prefixed(name, value);
 }
+// GLMNEXT-32 Phase 2: --prefix-cache-evict / SEIDAN_PREFIX_CACHE_EVICT
+int parse_prefix_cache_evict(const std::string& v, const std::string& shown) {
+    if (v == "lru") return 0;
+    if (v == "lineage") return 1;
+    throw std::invalid_argument(shown + " must be lru or lineage");
+}
+// GLMNEXT-32 Phase 2: one --prefix-cache-pin-<key> (CLI) or SEIDAN_PREFIX_CACHE_PIN_<KEY> (env) value.  The bounds that
+// depend on --context (min-tokens, max-suffix, snap-window) are checked once every option is known.
+void prefix_pin_option(Options& o, const std::string& key, const std::string& value, const std::string& shown) {
+    auto num = [&](long long lo, long long hi, const char* range) {
+        return int(parse_prefix_pin_int(value, lo, hi, shown + " must be an integer in " + range));
+    };
+    if (key == "gib") { bool is_auto = false; (void)parse_prefix_cache_pin_gib(value, is_auto); o.pin_gib = value; }
+    else if (key == "max") o.pin_max = num(1, 64, "1..64");
+    else if (key == "min-tokens") o.pin_min_tokens = num(256, INT32_MAX, "256..context");
+    else if (key == "max-suffix") o.pin_max_suffix = num(0, INT32_MAX, "0..context");
+    else if (key == "align") {
+        o.pin_align = num(64, 65536, "64..65536");
+        if (o.pin_align % 64) throw std::invalid_argument(shown + " must be a multiple of 64 in 64..65536");
+    }
+    else if (key == "snap-window") o.pin_snap_window = num(0, INT32_MAX, "0..context");
+    else if (key == "first") o.pin_first = num(0, 1, "0..1");
+    else if (key == "first-min-suffix") o.pin_first_min_suffix = num(1, 4096, "1..4096");
+    else if (key == "history") o.pin_history = num(1, 256, "1..256");
+    else if (key == "probation") o.pin_probation = num(1, 1024, "1..1024");
+    else if (key == "half-life") o.pin_half_life = num(1, 4096, "1..4096");
+    else if (key == "boundary-ids") o.pin_boundary = parse_prefix_pin_boundary_ids(value);
+    else throw std::invalid_argument("unknown option " + shown);
+}
 Options options(int argc, char** argv) {
     Options o;
     // GLMNEXT-83 WP5a: with --fast-prefill-optional 1 a refused --fast-prefill-* command line prints E2 (stage=cli) on
@@ -120,6 +161,15 @@ Options options(int argc, char** argv) {
         if (a == "--help" || a == "-h") {
             std::fprintf(stderr,"--prompt-end-reuse 0|1: save one text prompt boundary in pinned host memory (default OFF). GEN 0 supports prefill-only diagnostics.\n");
             std::fprintf(stderr,"--prefix-cache-ram-gib X: opt-in multi-slot host-RAM prefix cache budget in GiB, 0..128 (default 0 = OFF; env SEIDAN_PREFIX_CACHE_RAM_GIB).\n");
+            std::fprintf(stderr,"--prefix-cache-auto-pin 0|1: opt-in shared-prefix auto-pin in the RAM prefix cache (default 0; needs --prefix-cache-ram-gib > 0; env SEIDAN_PREFIX_CACHE_AUTO_PIN). "
+                                "--prefix-cache-pin-gib auto|X (auto = min(T/4, 8 GiB)) --prefix-cache-pin-max 1..64 (4) --prefix-cache-pin-min-tokens 256..context (2048) "
+                                "--prefix-cache-pin-max-suffix 0..context (4096) --prefix-cache-pin-align 64..65536, multiple of 64 (64) --prefix-cache-pin-snap-window 0..context (8192) "
+                                "--prefix-cache-pin-first 0|1 (1) --prefix-cache-pin-first-min-suffix 1..4096 (32) --prefix-cache-pin-history 1..256 (16) "
+                                "--prefix-cache-pin-probation 1..1024 (8) --prefix-cache-pin-half-life 1..4096 (32) --prefix-cache-pin-boundary-ids a,b (eog ids); "
+                                "every --prefix-cache-pin-* requires --prefix-cache-auto-pin 1 (env SEIDAN_PREFIX_CACHE_PIN_*, read only with auto-pin 1).\n");
+            std::fprintf(stderr,"--prefix-cache-report 0|1: the prefix cache keys at the end of DONE and one INFO line before READY (default: the auto-pin value; needs --prefix-cache-ram-gib > 0; env SEIDAN_PREFIX_CACHE_REPORT). "
+                                "--prefix-cache-evict lru|lineage: the turn entries' eviction order (default lru; env SEIDAN_PREFIX_CACHE_EVICT). "
+                                "With auto-pin 1 the line protocol also takes PCACHE CLEAR all|pins|turns between requests.\n");
             std::fprintf(stderr,"--elastic-cache 0|1: opt-in, idle prompt scratch (rows >= 8) and the latent blocks beyond the conversation lent to the expert cache at decode, taken back before use (default 0).\n");
             std::fprintf(stderr,"--mtp-expert-cache 0|1: opt-in, the NextN routed experts in the shared byte cache instead of 2.44 GiB resident (default 0). --mtp-moe-rows N: rows per NextN MoE call, 1..1152 (0 = 1152, default). --prompt-ring-lend 0|1: opt-in, the group prompt's residual ring borrowed from the expert cache per long prompt (default 0).\n");
             std::fprintf(stderr,"--kv-cache-quant fp16|q8|q4: opt-in MLA latent KV cache quantization (q8: int8 + F16 scale per 32, 544 B/row; q4: 4-bit + F16 scale per 32, 288 B/row; fp16 1024 B/row, default; env SEIDAN_KV_CACHE_QUANT / STRATA_GLM_KV_CACHE_QUANT). Key / gate / pooled stay F16; export_prefix writes F16.\n");
@@ -127,9 +177,9 @@ Options options(int argc, char** argv) {
             std::fprintf(stderr,"--image-prefix-reuse 0|1: opt-in prefix / prompt-end reuse for image requests when the token ids and the SHA-256 of every injected image row span in the reused prefix are equal (default OFF).\n");
             std::fprintf(stderr,"--prefill-auto N: opt-in G4 + expert MMQ contract0 for >=N new text tokens after prefix reuse; 0=OFF (default). Requires manual group/MMQ/layer-major OFF.\n");
             std::fprintf(stderr,"%s",serve::fast_cli_help());
-            std::fprintf(stderr, "seidan-serve --pack DIR [--profile FILE] [--cache-gib 12] [--v100-experts -1 (fill)] "
+            std::fprintf(stderr, "seidan-serve --pack DIR [--profile FILE] [--cache-gib 12] [--v100-experts -1 (fill secondary V100; 0 for single GPU)] "
                                  "[--rank-combine 0|1 (default 1)] [--context 4096] [--max-batch 2048] [--mtp 1] [--mtp-sampling 1] [--mtp-min-p 0.5] [--mtp-depth2 1] [--mtp-min-p2 0.8] [--prefetch 8] [--prefetch-budget 1] "
-                                 "[--cpu-threads 0] [--graphs 1] [--router-doorbell 1] [--prefill-dense-mmq 0|1] [--batch-prefetch-t N (chunk size that triggers all-expert prefetch; 0: env or default 128)] [--ids-doorbell 0|1] [--ids-spin-us N] [--hit-first 0|1|2 (decode hit-first; default 0, omitted: env STRATA_GLM_HIT_FIRST)] [--fill-5090 1024 (MiB left; -1 off)] [--byte-cache 1] [--short-suffix 16 (0 off)] [--layer-major-prefill 0] [--prefill-group 0..8 (omitted: env STRATA_GLM_PREFILL_GROUP)] [--layer-major-overlap 0] [--prompt-host-budget-mib 1024] [--prompt-trace 0] [--mtp-cache-only 0] [--mtp-last-row-ffn 0] [--stage-buffers N (1..8, explicit)] [--mla-head-batch 0] [--mla-head-exact-batch 0|1] [--bf16-gemv-exact-batch 0|1] [--dsa-scores-compact 0|1] [--dsa-raw-capacity N (0: OFF; positive multiple of 4)] [--dsa-partial-v2 0|1] [--dsa-partial-v2-heads 1|2|4] [--dsa-partial-v2-min-t N (1..2048; default 1, omitted: env/default)] [--kda-value-split 0] [--min-free-vram-mib 0] [--pf-after-launch 0|1] [--doorbell-us 0..2000 (200)] [--sched-spin 0|1] [--dsa-select-split 0|1] [--dsa-select-chunk 4096|8192 (8192)] [--cache-policy lru|aged_lfu (lru; env STRATA_GLM_CACHE_POLICY, decay STRATA_GLM_CACHE_DECAY 0.50..0.999, 0.90)] [--mtp-async-h2d 0|1 (0; env STRATA_GLM_MTP_ASYNC_H2D)] [--dsa-scores-reg 0|1 (0; env STRATA_GLM_DSA_SCORES_REG)] [--decode-summary 0|1 (0; env STRATA_GLM_DECODE_SUMMARY; stderr only)] [--mtp-draft-graph 0|1 (0; env STRATA_GLM_MTP_DRAFT_GRAPH; needs --graphs 1, the mtp expert cache and --mtp-async-h2d 1)] [--aged-reset-new-prompt 0|1 (0; env STRATA_GLM_AGED_RESET_NEW_PROMPT; with --cache-policy aged_lfu)]\n");
+                                 "[--cpu-threads 0] [--graphs 1] [--router-doorbell 1] [--prefill-dense-mmq 0|1 (default ON on sm_120; auto-OFF on non-sm_120)] [--prefill-expert-mmq 0|1 (opt-in on sm_120; auto-OFF on non-sm_120)] [--prefill-expert-mmq-contract 0|1] [--batch-prefetch-t N (chunk size that triggers all-expert prefetch; 0: env or default 128)] [--ids-doorbell 0|1] [--ids-spin-us N] [--hit-first 0|1|2 (decode hit-first; default 0, omitted: env STRATA_GLM_HIT_FIRST)] [--fill-5090 1024 (MiB left; -1 off)] [--byte-cache 1] [--short-suffix 16 (0 off)] [--layer-major-prefill 0] [--prefill-group 0..8 (omitted: env STRATA_GLM_PREFILL_GROUP)] [--layer-major-overlap 0] [--prompt-host-budget-mib 1024] [--prompt-trace 0] [--mtp-cache-only 0] [--mtp-last-row-ffn 0] [--stage-buffers N (1..8, explicit)] [--mla-head-batch 0] [--mla-head-exact-batch 0|1] [--bf16-gemv-exact-batch 0|1] [--dsa-scores-compact 0|1] [--dsa-raw-capacity N (0: OFF; positive multiple of 4)] [--dsa-partial-v2 0|1] [--dsa-partial-v2-heads 1|2|4] [--dsa-partial-v2-min-t N (1..2048; default 1, omitted: env/default)] [--kda-value-split 0] [--min-free-vram-mib 0] [--pf-after-launch 0|1] [--doorbell-us 0..2000 (200)] [--sched-spin 0|1] [--dsa-select-split 0|1] [--dsa-select-chunk 4096|8192 (8192)] [--cache-policy lru|aged_lfu (lru; env STRATA_GLM_CACHE_POLICY, decay STRATA_GLM_CACHE_DECAY 0.50..0.999, 0.90)] [--mtp-async-h2d 0|1 (0; env STRATA_GLM_MTP_ASYNC_H2D)] [--dsa-scores-reg 0|1 (0; env STRATA_GLM_DSA_SCORES_REG)] [--decode-summary 0|1 (0; env STRATA_GLM_DECODE_SUMMARY; stderr only)] [--mtp-draft-graph 0|1 (0; env STRATA_GLM_MTP_DRAFT_GRAPH; needs --graphs 1, the mtp expert cache and --mtp-async-h2d 1)] [--aged-reset-new-prompt 0|1 (0; env STRATA_GLM_AGED_RESET_NEW_PROMPT; with --cache-policy aged_lfu)]\n");
             std::exit(0);
         }
         if (++i == argc) {
@@ -158,6 +208,13 @@ Options options(int argc, char** argv) {
         }
         else if (a == "--prompt-end-reuse") o.prompt_end_reuse=serve::bounded_int(value,0,1)!=0;
         else if (a == "--prefix-cache-ram-gib") o.prefix_cache_ram_gib = parse_prefix_cache_ram_gib(value);
+        else if (a == "--prefix-cache-auto-pin") o.prefix_cache_auto_pin = serve::bounded_int(value, 0, 1);   // GLMNEXT-32 P2
+        else if (a == "--prefix-cache-report") o.prefix_cache_report = serve::bounded_int(value, 0, 1);
+        else if (a == "--prefix-cache-evict") o.prefix_cache_evict = parse_prefix_cache_evict(value, "--prefix-cache-evict");
+        else if (a.rfind("--prefix-cache-pin-", 0) == 0) {
+            if (o.pin_cli_flag.empty()) o.pin_cli_flag = a;
+            prefix_pin_option(o, a.substr(19), value, a);
+        }
         else if (a == "--image-mtp") o.image_mtp=serve::bounded_int(value,0,1)!=0;
         else if (a == "--image-prefix-reuse") o.image_prefix_reuse=serve::bounded_int(value,0,1)!=0;
         else if (a == "--mtp-sampling") o.mtp_sampling=serve::bounded_int(value,0,1)!=0;
@@ -293,6 +350,13 @@ Options options(int argc, char** argv) {
     // W247 build 6b C3 (opt-in): the MoE bridge decode graphs (the engine checks the same at open and logs it when ON)
     if (const char* v = env_or("STRATA_GLM_BRIDGE_GRAPH", nullptr); v && mtp_async::parse_01(v) < 0)   // set, not empty
         throw std::invalid_argument("STRATA_GLM_BRIDGE_GRAPH must be 0 or 1");
+    // Opt-in KDA pointer-state-keyed decode graphs (default OFF; Engine::open checks the same value)
+    {
+        bool kda_keyed_req = false;
+        if (!kda_graph::parse_kda_graph_keyed_env(
+                sparsion::getenv_prefixed("STRATA_GLM_KDA_GRAPH_KEYED"), kda_keyed_req))
+            throw std::invalid_argument("STRATA_GLM_KDA_GRAPH_KEYED must be 0 or 1");
+    }
     // Build 7a B7-1 (opt-in, default OFF): fine-grained latent floor lending (the engine checks the same at open)
     // KV cache quantization (opt-in, default fp16): a bad env value refuses startup before any CUDA call
     if (const char* v = env_or("STRATA_GLM_KV_CACHE_QUANT", nullptr); v && *v) {
@@ -332,6 +396,91 @@ Options options(int argc, char** argv) {
             o.prefix_cache_ram_gib = parse_prefix_cache_ram_gib(v);
         else
             o.prefix_cache_ram_gib = 0.0;
+    }
+    // GLMNEXT-32 Phase 2 (opt-in): auto-pin / report / evict (CLI > SEIDAN_ > SPARSION_ > STRATA_GLM_).  A CLI value
+    // that cannot work refuses startup; an inherited env value that cannot work (ram 0) is ignored with a WARN line.
+    {
+        const bool ram_on = o.prefix_cache_ram_gib > 0.0;
+        auto env01 = [](const char* name, const char* shown) -> int {
+            const char* v = env_or(name, nullptr);
+            if (!v) return -1;
+            if (std::strcmp(v, "0") == 0) return 0;
+            if (std::strcmp(v, "1") == 0) return 1;
+            throw std::invalid_argument(std::string(shown) + " must be 0 or 1");
+        };
+        if (o.prefix_cache_auto_pin == 1 && !ram_on)
+            throw std::invalid_argument("--prefix-cache-auto-pin 1 requires --prefix-cache-ram-gib > 0");
+        int ap = o.prefix_cache_auto_pin;
+        if (ap < 0) {
+            ap = env01("STRATA_GLM_PREFIX_CACHE_AUTO_PIN", "SEIDAN_PREFIX_CACHE_AUTO_PIN");
+            if (ap == 1 && !ram_on) {
+                std::fprintf(stderr, "WARN prefix_cache_auto_pin ignored reason=ram_gib_0\n");
+                ap = 0;
+            }
+        }
+        o.auto_pin = ap == 1;
+        if (!o.auto_pin && !o.pin_cli_flag.empty())
+            throw std::invalid_argument(o.pin_cli_flag + " requires --prefix-cache-auto-pin 1");
+        if (o.prefix_cache_report == 1 && !ram_on)
+            throw std::invalid_argument("--prefix-cache-report 1 requires --prefix-cache-ram-gib > 0");
+        int rp = o.prefix_cache_report;
+        if (rp < 0) {
+            rp = env01("STRATA_GLM_PREFIX_CACHE_REPORT", "SEIDAN_PREFIX_CACHE_REPORT");
+            if (rp == 1 && !ram_on) {
+                std::fprintf(stderr, "WARN prefix_cache_report ignored reason=ram_gib_0\n");
+                rp = 0;
+            }
+            if (rp < 0) rp = o.auto_pin ? 1 : 0;
+        }
+        o.cache_report = rp == 1;
+        if (o.prefix_cache_evict == 1 && !ram_on)
+            throw std::invalid_argument("--prefix-cache-evict lineage requires --prefix-cache-ram-gib > 0");
+        if (o.prefix_cache_evict < 0)
+            if (const char* v = env_or("STRATA_GLM_PREFIX_CACHE_EVICT", nullptr))
+                o.prefix_cache_evict = parse_prefix_cache_evict(v, "SEIDAN_PREFIX_CACHE_EVICT");
+        o.evict_lineage = ram_on && o.prefix_cache_evict == 1;
+        if (o.auto_pin) {
+            // the env's pin values only with auto-pin 1 (an inherited env never breaks a startup without it)
+            static const std::pair<const char*, const char*> kPinEnv[] = {
+                {"gib", "STRATA_GLM_PREFIX_CACHE_PIN_GIB"}, {"max", "STRATA_GLM_PREFIX_CACHE_PIN_MAX"},
+                {"min-tokens", "STRATA_GLM_PREFIX_CACHE_PIN_MIN_TOKENS"}, {"max-suffix", "STRATA_GLM_PREFIX_CACHE_PIN_MAX_SUFFIX"},
+                {"align", "STRATA_GLM_PREFIX_CACHE_PIN_ALIGN"}, {"snap-window", "STRATA_GLM_PREFIX_CACHE_PIN_SNAP_WINDOW"},
+                {"first", "STRATA_GLM_PREFIX_CACHE_PIN_FIRST"}, {"first-min-suffix", "STRATA_GLM_PREFIX_CACHE_PIN_FIRST_MIN_SUFFIX"},
+                {"history", "STRATA_GLM_PREFIX_CACHE_PIN_HISTORY"}, {"probation", "STRATA_GLM_PREFIX_CACHE_PIN_PROBATION"},
+                {"half-life", "STRATA_GLM_PREFIX_CACHE_PIN_HALF_LIFE"}};
+            auto unset = [&o](const std::string& k) {
+                if (k == "gib") return o.pin_gib.empty();
+                if (k == "max") return o.pin_max < 0;
+                if (k == "min-tokens") return o.pin_min_tokens < 0;
+                if (k == "max-suffix") return o.pin_max_suffix < 0;
+                if (k == "align") return o.pin_align < 0;
+                if (k == "snap-window") return o.pin_snap_window < 0;
+                if (k == "first") return o.pin_first < 0;
+                if (k == "first-min-suffix") return o.pin_first_min_suffix < 0;
+                if (k == "history") return o.pin_history < 0;
+                if (k == "probation") return o.pin_probation < 0;
+                return o.pin_half_life < 0;
+            };
+            for (const auto& kv : kPinEnv) {
+                if (!unset(kv.first)) continue;
+                if (const char* v = env_or(kv.second, nullptr))
+                    prefix_pin_option(o, kv.first, v, std::string("SEIDAN_") + (kv.second + 11));
+            }
+            if (o.pin_max < 0) o.pin_max = 4;
+            // min-tokens / max-suffix / snap-window: an explicit value above --context is refused, a default is
+            // clamped to it (resolve_prefix_pin_context_bounds)
+            resolve_prefix_pin_context_bounds(o.context, o.pin_min_tokens, o.pin_max_suffix, o.pin_snap_window);
+            if (o.pin_align < 0) o.pin_align = 64;
+            if (o.pin_first < 0) o.pin_first = 1;
+            if (o.pin_first_min_suffix < 0) o.pin_first_min_suffix = 32;
+            if (o.pin_history < 0) o.pin_history = 16;
+            if (o.pin_probation < 0) o.pin_probation = 8;
+            if (o.pin_half_life < 0) o.pin_half_life = 32;
+            bool is_auto = true;
+            const double pin_gib = o.pin_gib.empty() ? 0.0 : parse_prefix_cache_pin_gib(o.pin_gib, is_auto);
+            o.pin_budget = prefix_pin_budget_bytes(o.prefix_cache_ram_gib, is_auto, pin_gib);
+            if (o.pin_budget == 0) throw std::invalid_argument("--prefix-cache-auto-pin 1: the pinned budget is 0");
+        }
     }
     if (o.pack.empty() || o.cache_gib <= 0 || o.cache_gib > 1024 || o.context % 4)
         throw std::invalid_argument("--pack required; cache GiB > 0; context must be a multiple of 4");
@@ -480,6 +629,20 @@ int main(int argc, char** argv) {
         Model model;
         if (!model.open(o.pack, err)) throw std::runtime_error("model: " + err);
         if (o.context > model.hparams.context_length) throw std::invalid_argument("context exceeds model limit");
+        // GLMNEXT-32 Phase 2 (M4): the snap boundary tokens against the vocabulary, before READY
+        std::vector<int32_t> pin_boundary;
+        if (o.auto_pin) {
+            if (!o.pin_boundary.empty()) {
+                if (!prefix_pin_boundary_ids_in_vocab(o.pin_boundary, model.hparams.vocab_size))
+                    throw std::invalid_argument("--prefix-cache-pin-boundary-ids: a token id is outside the vocabulary");
+                pin_boundary = o.pin_boundary;
+            } else {
+                for (int64_t id : model.tokenizer.eog_ids)
+                    if (id >= 0 && id < model.hparams.vocab_size && id <= INT32_MAX) pin_boundary.push_back(int32_t(id));
+            }
+            if (pin_boundary.empty())
+                std::fprintf(stderr, "INFO prefix_cache_pin boundary=none snap=off reason=no_eog_ids (align only)\n");
+        }
         const auto snapshot=o.rank_combine?resolve_expert_rank(model,o.profile,err):nullptr;
         if (o.rank_combine && !snapshot) throw std::runtime_error("profile: " + err);
         const auto rank = o.rank_combine ? snapshot->global : rank_experts(model, o.profile, err);
@@ -573,6 +736,7 @@ int main(int argc, char** argv) {
         opt.prefill_auto=o.prefill_auto;
         opt.layer_major_overlap = o.layer_major_overlap;
         opt.prompt_trace = o.prompt_trace;
+        if (o.prefill_dense_mmq >= 0) opt.prefill_dense_mmq = (o.prefill_dense_mmq != 0);
         opt.prefill_expert_mmq=o.prefill_expert_mmq;
         opt.prefill_expert_mmq_contract=o.prefill_expert_mmq_contract;
         if(o.stage_buffers)opt.stage_buffers=o.stage_buffers;
@@ -639,8 +803,6 @@ int main(int argc, char** argv) {
         // (the planner above, or Engine::fast_prefill_status().skipped): then no hook and O2 before READY
         const serve::FastStartup fp_startup = serve::fast_cli_after_open(o, fp_planner_skipped, fp_planner_status,
                                                                          engine.fast_prefill_on(), engine.fast_prefill_status());
-        if (o.prefill_dense_mmq >= 0 && !engine.set_switch("prefill_dense_mmq", o.prefill_dense_mmq != 0))
-            throw std::runtime_error("engine: cannot set prefill_dense_mmq");
         if (o.ids_doorbell >= 0 && !engine.set_switch("ids_doorbell", o.ids_doorbell != 0))
             throw std::runtime_error("engine: cannot set ids_doorbell");
         if (o.dsa_partial_v2_heads > 0 && !engine.set_knob("dsa_partial_v2_heads", o.dsa_partial_v2_heads))
@@ -708,7 +870,8 @@ int main(int argc, char** argv) {
         if (engine.aged_reset_new_prompt())                // W234 Part 3a: only when active, stderr (stdout unchanged)
             std::fprintf(stderr, "INFO aged_reset_new_prompt=1\n");
         std::printf("INFO prefill_expert_mmq=%d prefill_expert_mmq_contract=%d prefill_expert_output_changes=%d\n",
-            int(o.prefill_expert_mmq),o.prefill_expert_mmq_contract,int(o.prefill_expert_mmq || o.prefill_auto>0));
+            int(engine.prefill_expert_mmq()), engine.prefill_expert_mmq_contract(),
+            int(engine.prefill_expert_output_changes()));
         std::printf("INFO mtp_last_row_ffn=%d\n",int(o.mtp_last_row_ffn));
         if(o.mtp_expert_cache || o.mtp_moe_rows || o.prompt_ring_lend)   // W8-VRAM: only when an opt-in is given (OFF stdout unchanged)
             std::printf("INFO w8_vram mtp_expert_cache=%d mtp_moe_rows=%d prompt_ring_lend=%d\n",int(o.mtp_expert_cache),
@@ -802,6 +965,19 @@ int main(int argc, char** argv) {
             startup_ms.total = ms_since(main_start);
             std::fprintf(stderr, "%s\n", coldstart::format_startup_ms(startup_ms).c_str());
         }
+        if (o.auto_pin || o.cache_report) {               // GLMNEXT-32 Phase 2: before READY (server.py reads INFO until it)
+            serve::PrefixCacheStartup pcs;
+            pcs.auto_pin = o.auto_pin;
+            pcs.report = o.cache_report;
+            pcs.lineage = o.evict_lineage;
+            pcs.budget_bytes = static_cast<uint64_t>(o.prefix_cache_ram_gib * 1073741824.0);
+            pcs.pin_budget_bytes = o.pin_budget;
+            pcs.pin_max = o.pin_max;
+            pcs.pin_min_tokens = o.pin_min_tokens;
+            pcs.pin_first = o.pin_first;
+            pcs.pin_align = o.pin_align;
+            std::printf("%s\n", serve::prefix_cache_startup_line(pcs).c_str());
+        }
         std::printf("READY %d stop\n", o.context);
         serve::Sequence<Engine, StepStats>::MtpStep mtp_step;
         if (o.mtp)
@@ -858,8 +1034,128 @@ int main(int argc, char** argv) {
         const uint64_t prefix_cache_budget = o.prefix_cache_ram_gib > 0.0
             ? static_cast<uint64_t>(o.prefix_cache_ram_gib * 1073741824.0)
             : 0ull;
-        PrefixCache prefix_cache(prefix_cache_budget);
+        PrefixCacheConfig prefix_cache_cfg;              // GLMNEXT-32 Phase 2: with auto-pin 0 and lru = PrefixCache(budget)
+        prefix_cache_cfg.budget_bytes = prefix_cache_budget;
+        prefix_cache_cfg.lineage_evict = o.evict_lineage;
+        if (o.auto_pin) {
+            prefix_cache_cfg.pin_budget_bytes = o.pin_budget;
+            prefix_cache_cfg.pin_max = size_t(o.pin_max);
+            prefix_cache_cfg.probation = uint32_t(o.pin_probation);
+            prefix_cache_cfg.half_life = uint32_t(o.pin_half_life);
+            prefix_cache_cfg.block_hash = true;
+        }
+        PrefixCache prefix_cache(prefix_cache_cfg);
         const bool prefix_cache_active = prefix_cache.enabled();
+        // GLMNEXT-32 Phase 2 (auto-pin only): the planner, the request clock of the pin scores (requests observed so far;
+        // the current request is pin_req_seq + 1), the request ids for note_restored, and the export size estimate
+        const bool pin_on = prefix_cache_active && o.auto_pin;
+        PrefixPinPlannerConfig pin_planner_cfg;
+        if (pin_on) {
+            pin_planner_cfg.min_tokens = size_t(o.pin_min_tokens);
+            pin_planner_cfg.min_gain = size_t(o.pin_min_tokens);
+            pin_planner_cfg.align = size_t(o.pin_align);
+            pin_planner_cfg.snap_window = size_t(o.pin_snap_window);
+            pin_planner_cfg.history = size_t(o.pin_history);
+            pin_planner_cfg.pin_first = o.pin_first == 1;
+            pin_planner_cfg.first_min_suffix = size_t(o.pin_first_min_suffix);
+            pin_planner_cfg.boundary_ids = pin_boundary;
+        }
+        PrefixPinPlanner pin_planner(pin_planner_cfg);
+        uint64_t pin_req_seq = 0;
+        const std::vector<int32_t>* pin_req_ids = nullptr;
+        int64_t kda_layers = 0, mla_caches = 0;
+        for (const auto& l : model.layers) {
+            if (l.attention == LayerKind::Attention::KDA) { if (!l.nextn) ++kda_layers; }
+            else ++mla_caches;
+        }
+        const PrefixExportShape pin_export_shape = prefix_export_shape(kda_layers, mla_caches, model.hparams.vocab_size,
+                                                                       model.hparams.embedding_length);
+        auto pc_log = [&prefix_cache](const char* event, const std::string& extra, size_t len, double ms) {
+            std::fprintf(stderr, "%s\n", PrefixCache::format_event_line(event, extra, prefix_cache.used_bytes(),
+                                                                       prefix_cache.slots(), len, ms).c_str());
+        };
+        auto pc_log_demoted = [&prefix_cache, &pc_log](const std::vector<uint64_t>& ids, const char* why) {
+            for (uint64_t id : ids) {
+                const PrefixCacheEntry* e = prefix_cache.find_by_id(id);
+                char ex[96];
+                std::snprintf(ex, sizeof ex, "id=%llu class=turn reason=%s", (unsigned long long) id, why);
+                pc_log("pin_demote", ex, e ? e->ids.size() : 0, 0.0);
+            }
+        };
+        auto pc_log_evicted = [&pc_log](const std::vector<PrefixCacheEviction>& evs) {
+            for (const auto& ev : evs) {
+                char ex[128];
+                std::snprintf(ex, sizeof ex, "id=%llu precision=%s entry_mib=%.1f", (unsigned long long) ev.id,
+                              prefix_precision_name(ev.precision), double(ev.bytes) / 1048576.0);
+                pc_log("evict", ex, ev.len, 0.0);
+            }
+        };
+        // auto-pin: reserve -> export -> commit (the peak stays inside the budget); cancel on any failure
+        auto pc_export_into = [&prefix_cache, &engine, &pc_log, &pc_log_demoted, &pc_log_evicted, &pin_req_seq,
+                               &pin_export_shape](const std::vector<int32_t>& ids, const std::vector<float>& lg,
+                                                  std::vector<PrefixImageSpan> cspans, PrefixPrecision prec,
+                                                  PrefixEntryClass cls, PrefixPinOrigin origin, std::string& err) -> bool {
+            const auto t0 = serve::Clock::now();
+            const uint64_t now = pin_req_seq + 1;
+            const char* cname = prefix_entry_class_name(cls);
+            PrefixReservation rv = prefix_cache.reserve(prefix_expected_bytes(int64_t(ids.size()), pin_export_shape), cls, origin, now);
+            pc_log_evicted(rv.evicted);
+            pc_log_demoted(rv.demoted, "admit");
+            if (rv.status != PrefixCachePutStatus::Stored) {
+                char ex[128];
+                std::snprintf(ex, sizeof ex, "class=%s reason=%s reserve_mib=%.1f", cname,
+                              prefix_cache_put_status_name(rv.status), double(rv.bytes) / 1048576.0);
+                pc_log(rv.status == PrefixCachePutStatus::SkippedPinFull ? "pin_full" :
+                       rv.status == PrefixCachePutStatus::SkippedNoRoom ? "no_room" : "skip", ex, ids.size(), serve::elapsed(t0));
+                return false;
+            }
+            {
+                char ex[96];
+                std::snprintf(ex, sizeof ex, "class=%s reserve_mib=%.1f", cname, double(rv.bytes) / 1048576.0);
+                pc_log("reserve", ex, ids.size(), 0.0);
+            }
+            try {
+                PrefixImage img;
+                if (!engine.export_prefix(img, err)) {
+                    prefix_cache.cancel(rv);
+                    char ex[64];
+                    std::snprintf(ex, sizeof ex, "class=%s reason=export_failed", cname);
+                    pc_log("reserve_cancel", ex, ids.size(), serve::elapsed(t0));
+                    return false;
+                }
+                img.set("tokens_sha256", prefix_tokens_sha256(ids.data(), ids.size()));
+                img.set("precision", prefix_precision_name(prec));
+                const auto res = prefix_cache.commit(rv, ids, std::move(cspans), lg, std::move(img), prec, now);
+                const double ms = serve::elapsed(t0);
+                pc_log_evicted(res.evicted);
+                pc_log_demoted(res.demoted, "admit");
+                if (res.overrun_bytes) {
+                    char ex[96];
+                    std::snprintf(ex, sizeof ex, "class=%s extra_mib=%.1f", cname, double(res.overrun_bytes) / 1048576.0);
+                    pc_log("reserve_settle", ex, ids.size(), 0.0);
+                }
+                if (res.status == PrefixCachePutStatus::Stored || res.status == PrefixCachePutStatus::UpgradedExact) {
+                    char ex[160];
+                    std::snprintf(ex, sizeof ex, "id=%llu class=%s precision=%s entry_mib=%.1f", (unsigned long long) res.id,
+                                  cname, prefix_precision_name(prec), double(res.entry_bytes) / 1048576.0);
+                    pc_log(cls == PrefixEntryClass::Pinned ? "pin_save" : "save", ex, ids.size(), ms);
+                    return true;
+                }
+                if (res.status == PrefixCachePutStatus::AlreadyPresent) {
+                    const PrefixCacheEntry* e = prefix_cache.find_by_id(res.id);
+                    return cls == PrefixEntryClass::Turn || (e && e->cls == PrefixEntryClass::Pinned);
+                }
+                char ex[128];
+                std::snprintf(ex, sizeof ex, "class=%s reason=%s entry_mib=%.1f", cname,
+                              prefix_cache_put_status_name(res.status), double(res.entry_bytes) / 1048576.0);
+                pc_log(res.status == PrefixCachePutStatus::SkippedPinFull ? "pin_full" :
+                       res.status == PrefixCachePutStatus::SkippedNoRoom ? "no_room" : "skip", ex, ids.size(), ms);
+                return false;
+            } catch (...) {                               // bad_alloc in the export / the copies: the reservation goes
+                prefix_cache.cancel(rv);
+                throw;
+            }
+        };
         if (prefix_cache_active) {
             char init_extra[128];
             std::snprintf(init_extra, sizeof init_extra, "budget_gib=%.2f budget_mib=%.1f",
@@ -880,9 +1176,10 @@ int main(int argc, char** argv) {
                 for (const auto& s : in) out.push_back(serve::ImageSpan{s.begin, s.count, s.digest});
                 return out;
             };
-            sequence.prefix_cache_lookup = [&prefix_cache](const std::vector<int32_t>& ids,
+            sequence.prefix_cache_lookup = [&prefix_cache, &pin_req_ids, pin_on](const std::vector<int32_t>& ids,
                                                            const std::vector<serve::ImageSpan>& cur_spans,
                                                            size_t min_len) -> Seq::PrefixCacheHit {
+                if (pin_on) pin_req_ids = &ids;          // GLMNEXT-32 Phase 2: note_restored on a successful restore
                 const auto t0 = serve::Clock::now();
                 const auto m = prefix_cache.best_match(ids, to_cache_spans(cur_spans), true, min_len);
                 const double ms = serve::elapsed(t0);
@@ -899,9 +1196,11 @@ int main(int argc, char** argv) {
                 out.id = m.id;
                 out.len = m.matched_len;
                 out.approximate = (m.precision != PrefixPrecision::Exact);
+                out.pinned = m.entry && m.entry->cls == PrefixEntryClass::Pinned;
                 return out;
             };
-            sequence.prefix_cache_restore = [&prefix_cache, &engine](uint64_t entry_id,
+            sequence.prefix_cache_restore = [&prefix_cache, &engine, &pin_req_ids, &pin_req_seq, &pc_log, &pc_log_demoted,
+                                             pin_on](uint64_t entry_id,
                                                                      std::vector<int32_t>& out_ids,
                                                                      std::vector<float>& out_logits,
                                                                      std::vector<serve::ImageSpan>& out_spans,
@@ -933,9 +1232,20 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "%s\n",
                              PrefixCache::format_event_line("hit", ex, prefix_cache.used_bytes(),
                                                             prefix_cache.slots(), e->ids.size(), ms).c_str());
+                if (pin_on && pin_req_ids) {             // GLMNEXT-32 Phase 2 (X3): count the restore, not the lookup
+                    const bool was_pin = e->cls == PrefixEntryClass::Pinned;
+                    const size_t len = e->ids.size();
+                    std::vector<uint64_t> demoted;
+                    const int k = prefix_cache.note_restored(entry_id, *pin_req_ids, pin_req_seq + 1, &demoted);
+                    pc_log_demoted(demoted, "admit");
+                    char px[96];
+                    std::snprintf(px, sizeof px, "id=%llu class=%s", (unsigned long long) entry_id, was_pin ? "pin" : "turn");
+                    if (k == 1) pc_log("pin_hit", px, len, 0.0);
+                    else if (k == 2) pc_log("pin_promote", std::string(px) + " reason=distinct_suffix", len, 0.0);
+                }
                 return true;
             };
-            sequence.prefix_cache_save = [&prefix_cache, &engine](const std::vector<int32_t>& ids,
+            sequence.prefix_cache_save = [&prefix_cache, &engine, &pc_export_into, pin_on](const std::vector<int32_t>& ids,
                                                                   const std::vector<float>& lg,
                                                                   const std::vector<serve::ImageSpan>& spans,
                                                                   bool approx,
@@ -944,6 +1254,8 @@ int main(int argc, char** argv) {
                 const PrefixPrecision prec = approx ? PrefixPrecision::FastPrefillApprox : PrefixPrecision::Exact;
                 auto cspans = to_cache_spans(spans);
                 if (prefix_cache.contains_equivalent(ids, cspans, prec, true)) return false;
+                if (pin_on)                               // GLMNEXT-32 Phase 2: reserve -> export -> commit (B2-4)
+                    return pc_export_into(ids, lg, std::move(cspans), prec, PrefixEntryClass::Turn, PrefixPinOrigin::None, serr);
                 PrefixImage img;
                 if (!engine.export_prefix(img, serr)) {
                     std::fprintf(stderr, "%s\n",
@@ -983,6 +1295,81 @@ int main(int argc, char** argv) {
                 }
                 return false;
             };
+            if (pin_on) {                                 // GLMNEXT-32 Phase 2: the auto-pin hooks
+                sequence.pin_max_suffix = size_t(o.pin_max_suffix);
+                sequence.prefix_pin_plan = [&prefix_cache, &pin_planner, &pin_req_seq, &pin_export_shape, &o](
+                        const serve::Request& req, const std::vector<serve::ImageSpan>& spans, bool spans_ok,
+                        size_t reused) -> Seq::PrefixPinDecision {
+                    Seq::PrefixPinDecision d;
+                    size_t first_image = req.ids.size();
+                    bool image_ok = true;
+                    if (!req.vision_path.empty()) {       // X1: only a verified image request with prefix_images_from
+                        image_ok = o.image_prefix_reuse && spans_ok && !spans.empty() && spans.front().begin >= 0;
+                        if (image_ok) first_image = size_t(spans.front().begin);
+                    }
+                    const auto cspans = to_cache_spans(spans);
+                    const size_t covered = image_ok ? prefix_cache.longest_pinned_prefix(req.ids, cspans) : 0;
+                    const PinPlan p = pin_planner.plan(req.ids, first_image, image_ok, reused, covered);
+                    d.split = p.B;
+                    d.promote_end = p.promote_end;
+                    d.origin = uint8_t(p.origin);
+                    d.reason = p.reason;
+                    if (p.B > 0) {                        // B2-1: admission (demotions allowed) - nothing changed here
+                        const uint64_t need = prefix_reserve_bytes(prefix_expected_bytes(int64_t(p.B), pin_export_shape),
+                                                                   prefix_cache.config());
+                        const PrefixPinAdmission adm = prefix_cache.can_admit_pin(need, p.origin, pin_req_seq + 1);
+                        if (!adm.ok) { d.split = 0; d.reason = adm.reason; }
+                    }
+                    return d;
+                };
+                sequence.prefix_pin_save = [&prefix_cache, &pc_export_into, &pc_log, &pc_log_demoted, &pin_req_seq](
+                        const std::vector<int32_t>& pre, const std::vector<float>& lg, bool approx, uint8_t origin,
+                        std::string& err) -> bool {
+                    const PrefixPrecision prec = approx ? PrefixPrecision::FastPrefillApprox : PrefixPrecision::Exact;
+                    const PrefixPinOrigin org = PrefixPinOrigin(origin);
+                    if (const PrefixCacheEntry* e = prefix_cache.find_equivalent(pre)) {   // (e)(ii): no export
+                        if (e->cls == PrefixEntryClass::Pinned) return true;
+                        if (e->precision == PrefixPrecision::Exact || prec == PrefixPrecision::FastPrefillApprox) {
+                            const uint64_t id = e->id;
+                            const size_t len = e->ids.size();
+                            std::vector<uint64_t> demoted;
+                            const bool ok = prefix_cache.promote_to_pin(id, org, pin_req_seq + 1, &demoted);
+                            pc_log_demoted(demoted, "admit");
+                            char ex[96];
+                            std::snprintf(ex, sizeof ex, "id=%llu class=pin reason=%s", (unsigned long long) id,
+                                          ok ? "equivalent_turn" : "pin_full");
+                            pc_log(ok ? "pin_promote" : "pin_full", ex, len, 0.0);
+                            return ok;
+                        }
+                    }
+                    return pc_export_into(pre, lg, {}, prec, PrefixEntryClass::Pinned, org, err);
+                };
+                sequence.prefix_pin_promote = [&prefix_cache, &pc_log, &pc_log_demoted, &pin_req_seq](
+                        const std::vector<int32_t>& ids, uint8_t origin) -> bool {
+                    const PrefixCacheEntry* e = prefix_cache.find_equivalent(ids);
+                    if (!e || e->cls == PrefixEntryClass::Pinned) return false;
+                    const uint64_t id = e->id;
+                    std::vector<uint64_t> demoted;
+                    const bool ok = prefix_cache.promote_to_pin(id, PrefixPinOrigin(origin), pin_req_seq + 1, &demoted);
+                    pc_log_demoted(demoted, "admit");
+                    char ex[96];
+                    std::snprintf(ex, sizeof ex, "id=%llu class=pin reason=%s", (unsigned long long) id, ok ? "prompt_end" : "pin_full");
+                    pc_log(ok ? "pin_promote" : "pin_full", ex, ids.size(), 0.0);
+                    return ok;
+                };
+                sequence.prefix_pin_observe = [&prefix_cache, &pin_planner, &pin_req_seq, &pin_req_ids, &pc_log_demoted, &o](
+                        const serve::Request& req, const serve::Result&, const std::vector<serve::ImageSpan>& spans,
+                        bool spans_ok) {
+                    size_t len = req.ids.size();
+                    if (!req.vision_path.empty())         // M6: an image request up to its first image, if verified
+                        len = o.image_prefix_reuse && spans_ok && !spans.empty() && spans.front().begin > 0
+                                  ? size_t(spans.front().begin) : 0;
+                    pin_planner.observe(req.ids, len);
+                    ++pin_req_seq;
+                    pc_log_demoted(prefix_cache.tick_request(pin_req_seq), "probation");
+                    pin_req_ids = nullptr;
+                };
+            }
         }
         // W8-GPUSAMP (opt-in, default OFF): STRATA_GLM_TRUNK_PICK=1 keeps the MTP verify rows on the device (the
         // decisions are those of the full rows). Not with the logits digest / byte diagnostics (they read every row).
@@ -1062,6 +1449,27 @@ int main(int argc, char** argv) {
                     return fast->run_vision(req.ids,split,lg,st,e,stop,progress);
                 };
             }
+            // GLMNEXT-32 Phase 2 (auto-pin): the text prefix [0, B) through the DLL (decide already answered for [0, N)),
+            // and Option A at split_eff = B; observe_current skips these requests (tried_fast)
+            if(pin_on) {
+                sequence.pin_fast_min=size_t((std::max)(0,o.fp_route.min_tokens));
+                sequence.fast_prompt_prefix=[&](const serve::Request& req,size_t B,std::vector<float>& lg,StepStats& st,std::string& e,
+                                                const std::atomic<bool>& stop,const std::function<void(size_t,size_t)>& progress) {
+                    tried_fast=true;
+                    return fast->run_prefix(req.ids,B,lg,st,e,stop,progress);
+                };
+                if(o.fp_route.vision_prefix) {
+                    sequence.fast_vision_pin_decide=[&](const serve::Request& req,size_t begin,size_t split) {
+                        return fast->decide_vision(req.ids,begin,split,true);
+                    };
+                    sequence.fast_vision_pin_prompt=[&](const serve::Request& req,size_t split,std::vector<float>& lg,StepStats& st,
+                                                        std::string& e,const std::atomic<bool>& stop,
+                                                        const std::function<void(size_t,size_t)>& progress) {
+                        tried_fast=true;
+                        return fast->run_vision(req.ids,split,lg,st,e,stop,progress,true);
+                    };
+                }
+            }
             // GLMNEXT-85 Option B1 (--fast-prefill-vision-full 1): the whole image prompt through the DLL's _img_v1 entry.
             // The rows are the request's GPI1 rows, read once into `loaded` (the same rows image_spans_of hashed with
             // --image-prefix-reuse 1); unreadable rows: decide answers 0 (images_unreadable) and the current path reports
@@ -1098,6 +1506,25 @@ int main(int argc, char** argv) {
                 box->lines.pop_front();
             }
             if (line.text == "QUIT") break;
+            pin_req_ids = nullptr;
+            // GLMNEXT-32 Phase 2 (M3): PCACHE CLEAR all|pins|turns between requests, only with auto-pin (otherwise the
+            // line reaches serve::parse and answers ERR expected GEN, as before)
+            if (pin_on && line.text.rfind("PCACHE ", 0) == 0) {
+                std::istringstream in(line.text);
+                std::string w0, w1, scope_word, extra;
+                in >> w0 >> w1 >> scope_word;
+                PrefixClearScope scope = PrefixClearScope::All;
+                if (w1 != "CLEAR" || !parse_prefix_clear_scope(scope_word, scope) || (in >> extra)) {
+                    std::printf("ERR prefix_cache_clear bad_scope\n");
+                    continue;
+                }
+                prefix_cache.clear(scope);
+                if (scope == PrefixClearScope::All) pin_planner.clear();
+                const auto st = prefix_cache.stats();
+                pc_log("clear", std::string("scope=") + prefix_clear_scope_name(scope), 0, 0.0);
+                std::printf("%s\n", serve::prefix_cache_cleared_line(scope, st).c_str());
+                continue;
+            }
             try {
                 const auto req = serve::parse(line.text, int(model.hparams.vocab_size), prompt_end_active || prefix_cache_active);
                 check_vram(); // reject before any request cache/sequence mutation
@@ -1110,7 +1537,7 @@ int main(int argc, char** argv) {
                     [](int32_t token) { std::printf("T %d\n", token); serve::logits_digest().token(token); });
                 if(fast && o.fp_route.calib) {             // GLMNEXT-83 WP5a: the current path's speed (calib 1 only)
                     const serve::FastCurrentObs x=serve::fast_cli_current_obs(req.ids.size(),r.reused,r.prompt_ms,
-                        r.prompt_snapshot_save_ms+r.prefix_cache_save_ms,
+                        r.prompt_snapshot_save_ms+r.prefix_cache_save_ms+r.prefix_pin_save_ms,   // GLMNEXT-32 (B1-5)
                         r.prompt_snapshot_restore_ms+r.prefix_cache_restore_ms);
                     fast->observe_current(x.todo,x.prefill_only_ms,!req.vision_path.empty(),tried_fast,r.finish=="cancel");
                 }
@@ -1169,6 +1596,8 @@ int main(int argc, char** argv) {
                     (unsigned long long)(r.prompt_snapshot_save_ms*1000),(unsigned long long)(r.prompt_snapshot_restore_ms*1000),r.prompt_snapshot_error.c_str());
                 if(o.image_prefix_reuse)std::printf(" prompt_reuse_image_spans=%zu prompt_reuse_image_reused_spans=%zu prompt_reuse_image_id=%s prompt_reuse_image_hash_us=%llu",
                     r.image_spans,r.image_reused_spans,r.image_id.c_str(),(unsigned long long)(r.image_hash_ms*1000));
+                if(o.cache_report && prefix_cache_active)  // GLMNEXT-32 Phase 2 (--prefix-cache-report 1 only)
+                    std::fputs(serve::prefix_cache_done_keys(r,prefix_cache.stats()).c_str(),stdout);
                 std::putchar('\n');
             } catch (const std::exception& e) {
                 std::string message = e.what();

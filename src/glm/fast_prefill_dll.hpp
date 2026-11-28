@@ -119,6 +119,9 @@ inline bool fast_dll_open(const FastDllLoader& L, const std::string& path, const
     a.has_kv_in_place_fn = fast_dll_symbol<FastHasKvInPlaceFn>(L, m, kFastSymHasKvInPlace);  // R7.4 Phase 2C: optional
     a.kv_in_place = a.has_v2() && a.run_borrowed_v3 != nullptr && a.run_borrowed_img_v2 != nullptr &&
                     a.has_kv_in_place_fn != nullptr && a.has_kv_in_place_fn() == 1;
+    a.kv_in_place_caps_fn = fast_dll_symbol<FastKvInPlaceCapsFn>(L, m, kFastSymKvInPlaceCaps);  // optional
+    a.has_kv_in_place_caps_export = (a.kv_in_place_caps_fn != nullptr);
+    a.kv_in_place_caps = (a.kv_in_place && a.kv_in_place_caps_fn != nullptr) ? a.kv_in_place_caps_fn() : 0u;
     if (!a.has_v1()) {
         std::string missing;
         auto need = [&missing](bool have, const char* name) { if (!have) missing += std::string(missing.empty() ? "" : ", ") + name; };
@@ -155,6 +158,11 @@ inline const char* fast_dll_chunk_iq_export(const FastPrefillApi& a) { return a.
 
 /// R7.4 Phase 2C: "1" when p2_prefix_has_kv_in_place() == 1 with v2/v3/img_v2, "0" otherwise (absent is never an open error).
 inline const char* fast_dll_kv_in_place_export(const FastPrefillApi& a) { return a.has_kv_in_place() ? "1" : "0"; }
+
+/// Returns the probed kv_in_place capability bitmask when the optional caps export is present and kv_in_place is active, else 0.
+inline uint32_t fast_dll_kv_in_place_caps(const FastPrefillApi& a) noexcept {
+    return (a.has_kv_in_place() && a.has_kv_in_place_caps_export) ? a.kv_in_place_caps : 0u;
+}
 
 /// "1" both v2 exports, "0" none, "partial" one of them (reported, used only by api 2 which refuses it).
 inline const char* fast_dll_v2_exports(const FastPrefillApi& a) {

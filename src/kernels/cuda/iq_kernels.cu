@@ -738,11 +738,26 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 }
 
 #if !defined(STRATA_GLM_V100_MINIMAL) && !defined(__HIPCC__)
+namespace {
+gemm_detail::DeviceTcProbeCache& grouped_tc_cache() {
+    static gemm_detail::DeviceTcProbeCache cache;
+    return cache;
+}
+}  // namespace
+
+NativeInt8TcProbe native_grouped_tensor_core_probe(int device) {
+    return grouped_tc_cache().probe(device, reinterpret_cast<const void*>(gemm_detail::grouped<22, false>));
+}
+
 void native_expert_iq2_prefill_hq(const NativeExpertLayout& L,const unsigned long long* ptr,
  const int32_t* start,const int32_t* ng,const int32_t* tok,const int32_t* dst,
  int groups,int entries,const void* xq,void* scratch,void* stream) {
     // Additive prompt-only entry: exactly the original IQ2_S prefix launches.
     if(L.gu_type!=22||groups<=0||entries<=0)return;
+    if(!grouped_tc_cache().lazy_available(stream, reinterpret_cast<const void*>(gemm_detail::grouped<22, false>),
+                                          "native_grouped_tc")) {
+        throw std::runtime_error("expert MMQ native IQ2 GU requires SM120 native grouped image");
+    }
     const auto s=static_cast<cudaStream_t>(stream);
     const size_t fa=(size_t(entries)*size_t(L.n_ff)*4+255)&~size_t(255);
     auto* gate=static_cast<float*>(scratch);
@@ -760,6 +775,13 @@ void native_expert_iq2_prefill_hq(const NativeExpertLayout& L,const unsigned lon
     swiglu_entries_kernel<<<unsigned((nh+255)/256),256,0,s>>>(gate,up,h,nh,L.clamp);
     quantize_q8_1_kernel<<<unsigned((nh+255)/256),256,0,s>>>(h,hq,nh);
     check("expert MMQ native IQ2 hq");
+}
+#elif !defined(STRATA_GLM_V100_MINIMAL) && defined(__HIPCC__)
+NativeInt8TcProbe native_grouped_tensor_core_probe(int device) {
+    NativeInt8TcProbe r;
+    r.device = device;
+    r.reason = "hip_backend";
+    return r;
 }
 #endif
 
@@ -842,6 +864,23 @@ void native_expert_grouped_mmvq(const NativeExpertLayout& L, const unsigned long
 }
 #endif
 
+#if !defined(STRATA_GLM_V100_MINIMAL)
+void native_expert_grouped_dispatch(const NativeExpertLayout& L, const unsigned long long* ptr, const int32_t* start,
+                                    const int32_t* ng, const int32_t* dst, const int32_t* tok, int64_t cg,
+                                    int64_t ce, const void* x, void* scratch, float* out, void* s,
+                                    bool allow_tensor_core) {
+#if !defined(__HIPCC__)
+    if (native_expert_grouped_use_tensor_core(L.gu_type, L.d_type, ce, allow_tensor_core)) {
+        expert_grouped_impl<true>(L, ptr, start, ng, dst, tok, cg, ce, x, scratch, out, s);
+        return;
+    }
+#else
+    (void) allow_tensor_core;
+#endif
+    expert_grouped_impl<false>(L, ptr, start, ng, dst, tok, cg, ce, x, scratch, out, s);
+}
+#endif
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* ptr, const int32_t* start,
                            const int32_t* ng, const int32_t* dst, const int32_t* tok, int64_t cg,
                            int64_t ce, const void* x, void* scratch, float* out, void* s) {
@@ -850,10 +889,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // kernels; no device count readback, extra launch, allocation or barrier.
     // GLM53FLASH-87: the Q2 file's layers (IQ2_XXS gate/up with IQ3_XXS or IQ4_XS down) take the same prompt path;
     // the condition for every other format pair is the one before.
-    if (ce > 8 && (((L.gu_type == 21 || L.gu_type == 22) && (L.d_type == 21 || L.d_type == 23)) ||
-                   (L.gu_type == 16 && (L.d_type == 18 || L.d_type == 23)))) {
-        expert_grouped_impl<true>(L, ptr, start, ng, dst, tok, cg, ce, x, scratch, out, s);
-        return;
+    if (ce > 8 && native_expert_grouped_tc_pair(L.gu_type, L.d_type)) {
+        const bool allow_tc = grouped_tc_cache().lazy_available(
+            s, reinterpret_cast<const void*>(gemm_detail::grouped<22, false>), "native_grouped_tc");
+        if (allow_tc) {
+            expert_grouped_impl<true>(L, ptr, start, ng, dst, tok, cg, ce, x, scratch, out, s);
+            return;
+        }
     }
 #endif
     expert_grouped_impl<false>(L, ptr, start, ng, dst, tok, cg, ce, x, scratch, out, s);

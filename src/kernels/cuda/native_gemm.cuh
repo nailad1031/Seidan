@@ -2,8 +2,16 @@
 // ggml-cuda/{mmq-load-tiles.cuh,mma.cuh,mmid.cuh}, MIT (third_party/ggml/LICENSE).
 // Strata's Q8_1 layout, entry indirection, scale arithmetic and dispatch are local.
 #pragma once
+#include "strata/kernels/native_mmvq.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
 #ifndef GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -12,6 +20,189 @@
 
 namespace strata::kernels::gemm_detail {
 constexpr int expert_threshold = 16; // 5090 crossover: 12 marginal, 16 consistently beneficial.
+
+// Per-TU, per-device thread-safe admission cache for sm_120 integer MMA kernels.
+// Each TU instantiates its own DeviceTcProbeCache for its own representative kernel symbol.
+class DeviceTcProbeCache {
+public:
+    NativeInt8TcProbe probe(int requested_device, const void* symbol) {
+        int dev = requested_device;
+        if (dev < 0) {
+            const cudaError_t ge = cudaGetDevice(&dev);
+            if (ge != cudaSuccess) {
+                throw std::runtime_error(std::string("native INT8 TC probe cudaGetDevice: ") + cudaGetErrorString(ge));
+            }
+        }
+        if (dev < 0) {
+            throw std::invalid_argument("native INT8 TC probe: invalid device");
+        }
+        RawProbe raw{};
+        if (!try_get_cached(dev, raw)) {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!try_get_cached_locked(dev, raw)) {
+                raw = probe_uncached(dev, symbol);
+                store_locked(dev, raw);
+            }
+        }
+        const NativeInt8TcEnv env = read_native_int8_tc_env();
+        return resolve_native_int8_tc(dev, raw.cc_major, raw.cc_minor, raw.attr_ok, raw.binary_version,
+                                      raw.ptx_version, env.disabled, env.name);
+    }
+
+    bool lazy_available(void* stream, const void* symbol, const char* label) {
+        const NativeInt8TcEnv env = read_native_int8_tc_env();
+        if (env.disabled) return false;
+        int dev = -1;
+        const cudaError_t ge = cudaGetDevice(&dev);
+        if (ge != cudaSuccess) {
+            throw std::runtime_error(std::string("native INT8 TC cudaGetDevice: ") + cudaGetErrorString(ge));
+        }
+        RawProbe raw{};
+        if (try_get_cached(dev, raw)) {
+            return resolve_native_int8_tc(dev, raw.cc_major, raw.cc_minor, raw.attr_ok, raw.binary_version,
+                                          raw.ptx_version, false, nullptr)
+                .available;
+        }
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const cudaError_t ce = cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &cap);
+        bool capturing = false;
+        if (ce == cudaErrorStreamCaptureImplicit) {
+            (void) cudaGetLastError();
+            capturing = true;
+        } else if (ce != cudaSuccess) {
+            throw std::runtime_error(std::string("native INT8 TC cudaStreamIsCapturing: ") + cudaGetErrorString(ce));
+        } else {
+            capturing = (cap != cudaStreamCaptureStatusNone);
+        }
+        if (capturing) {
+            if (!capture_warned_.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "INFO %s capture_deferred=1 device=%d reason=capture_unprobed "
+                             "(DP4A fallback for this call; not cached)\n",
+                             label, dev);
+            }
+            return false;
+        }
+        return probe(dev, symbol).available;
+    }
+
+private:
+    struct RawProbe {
+        int cc_major = 0;
+        int cc_minor = 0;
+        bool attr_ok = false;
+        int binary_version = 0;
+        int ptx_version = 0;
+    };
+    struct FastSlot {
+        std::atomic<bool> ready{false};
+        RawProbe raw{};
+    };
+    static constexpr int kFastDevices = 64;
+
+    bool try_get_cached(int dev, RawProbe& out) {
+        if (dev >= 0 && dev < kFastDevices) {
+            const FastSlot& slot = fast_[size_t(dev)];
+            if (slot.ready.load(std::memory_order_acquire)) {
+                out = slot.raw;
+                return true;
+            }
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = overflow_.find(dev);
+        if (it == overflow_.end()) return false;
+        out = it->second;
+        return true;
+    }
+
+    bool try_get_cached_locked(int dev, RawProbe& out) const {
+        if (dev >= 0 && dev < kFastDevices) {
+            const FastSlot& slot = fast_[size_t(dev)];
+            if (slot.ready.load(std::memory_order_relaxed)) {
+                out = slot.raw;
+                return true;
+            }
+            return false;
+        }
+        const auto it = overflow_.find(dev);
+        if (it == overflow_.end()) return false;
+        out = it->second;
+        return true;
+    }
+
+    void store_locked(int dev, const RawProbe& raw) {
+        if (dev >= 0 && dev < kFastDevices) {
+            FastSlot& slot = fast_[size_t(dev)];
+            slot.raw = raw;
+            slot.ready.store(true, std::memory_order_release);
+        } else {
+            overflow_[dev] = raw;
+        }
+    }
+
+    static RawProbe probe_uncached(int dev, const void* symbol) {
+        RawProbe raw{};
+        cudaError_t e = cudaDeviceGetAttribute(&raw.cc_major, cudaDevAttrComputeCapabilityMajor, dev);
+        if (e != cudaSuccess) {
+            throw std::runtime_error(std::string("native INT8 TC probe cc_major: ") + cudaGetErrorString(e));
+        }
+        e = cudaDeviceGetAttribute(&raw.cc_minor, cudaDevAttrComputeCapabilityMinor, dev);
+        if (e != cudaSuccess) {
+            throw std::runtime_error(std::string("native INT8 TC probe cc_minor: ") + cudaGetErrorString(e));
+        }
+        if (raw.cc_major < 12) return raw;
+
+        int prev_dev = -1;
+        const cudaError_t ge = cudaGetDevice(&prev_dev);
+        if (ge != cudaSuccess) {
+            throw std::runtime_error(std::string("native INT8 TC probe cudaGetDevice: ") + cudaGetErrorString(ge));
+        }
+        bool switched = false;
+        if (prev_dev != dev) {
+            const cudaError_t se = cudaSetDevice(dev);
+            if (se != cudaSuccess) {
+                throw std::runtime_error(std::string("native INT8 TC probe cudaSetDevice: ") + cudaGetErrorString(se));
+            }
+            switched = true;
+        }
+
+        cudaFuncAttributes attr{};
+        const cudaError_t ae = cudaFuncGetAttributes(&attr, symbol);
+        std::string query_err;
+        if (ae == cudaSuccess) {
+            raw.attr_ok = true;
+            raw.binary_version = attr.binaryVersion;
+            raw.ptx_version = attr.ptxVersion;
+        } else if (ae == cudaErrorInvalidDeviceFunction || ae == cudaErrorNoKernelImageForDevice) {
+            (void) cudaGetLastError();
+            raw.attr_ok = false;
+        } else {
+            query_err = std::string("native INT8 TC image query: ") + cudaGetErrorString(ae);
+        }
+
+        if (switched) {
+            const cudaError_t re = cudaSetDevice(prev_dev);
+            if (re != cudaSuccess) {
+                const std::string restore_err =
+                    std::string("native INT8 TC probe restore cudaSetDevice: ") + cudaGetErrorString(re);
+                if (!query_err.empty()) {
+                    throw std::runtime_error(query_err + "; " + restore_err);
+                }
+                throw std::runtime_error(restore_err);
+            }
+        }
+        if (!query_err.empty()) {
+            throw std::runtime_error(query_err);
+        }
+        return raw;
+    }
+
+    std::array<FastSlot, kFastDevices> fast_{};
+    std::mutex mu_;
+    std::unordered_map<int, RawProbe> overflow_;
+    std::atomic<bool> capture_warned_{false};
+};
 
 // Four consecutive, signed quantized values in logical K order. No FP16 weight
 // reconstruction: subscales are applied to the integer MMA results in FP32.

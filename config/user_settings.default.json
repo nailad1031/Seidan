@@ -12,6 +12,7 @@
   "max_batch": 0,
   "kv_cache_quant": "fp16",
   "prefix_cache_ram_gib": 16,
+  "prefix_cache_auto_pin": false,
   "v100_experts": "auto",
   "fast_prefill": "auto",
   "vision_enabled": "auto",

@@ -404,6 +404,116 @@ void test_cli() {
     }
 }
 
+// ------------------------------------------------------------------------------------------------------ 7 Phase 3 unpack
+/// Host parity check for the 4-byte Q8 / 2-byte Q4 bit extraction used in Phase 3 of dsa_attn_partial_v2_q_kernel
+/// (and dsa_attn_partial_q_kernel) against kvq::dequant(row, mode, 4*tid + k) across all 128 threads and 16 groups,
+/// plus Phase 1 lane indexing (d = lane + 32*k) and 256K row-offset arithmetic.
+void test_phase3_vector_unpack() {
+    for (int mode : {kvq::kQ8, kvq::kQ4}) {
+        const int64_t rb = kvq::row_bytes(mode);
+        const int so = kvq::scale_offset(mode);
+        CHECK((mode == kvq::kQ8 ? rb % 4 == 0 : rb % 2 == 0) && so % 2 == 0);
+        // 256K end-of-context byte offset fits safely in int64_t without overflow
+        const int64_t end_off = int64_t(262143) * rb;
+        CHECK(end_off > 0 && end_off / rb == 262143);
+
+        // Build diverse quantized rows: realistic outlier rows + synthetic rows covering all Q8/Q4 codes & signed-zero scales
+        std::vector<uint8_t> rows;
+        const std::vector<float> x = make_rows(16, true, mode == kvq::kQ8 ? 101u : 202u);
+        (void) quant_cache(x, mode, &rows);
+
+        const size_t base_rows = rows.size() / size_t(rb);
+        const size_t extra_rows = 3;
+        rows.resize((base_rows + extra_rows) * size_t(rb), 0);
+        // Extra row 0: all-zero codes, alternating +0.0 and -0.0 F16 scales
+        uint8_t* r0 = rows.data() + base_rows * size_t(rb);
+        for (int g = 0; g < kvq::kGroups; ++g) {
+            const uint16_t sc = (g & 1) ? 0x8000u : 0x0000u;
+            std::memcpy(r0 + so + 2 * g, &sc, 2);
+        }
+        // Extra row 1: exhaustive Q8 int8 codes [-127..127] or Q4 nibbles [0..15] across all 16 groups
+        uint8_t* r1 = rows.data() + (base_rows + 1) * size_t(rb);
+        for (int g = 0; g < kvq::kGroups; ++g) {
+            const uint16_t sc = kvq::float_to_half((g & 1) ? -0.125f * float(g + 1) : 0.25f * float(g + 1));
+            std::memcpy(r1 + so + 2 * g, &sc, 2);
+        }
+        if (mode == kvq::kQ8) {
+            for (int j = 0; j < kLatent; ++j) r1[j] = uint8_t(int8_t((j % 255) - 127));
+        } else {
+            for (int b = 0; b < kLatent / 2; ++b) {
+                const uint8_t lo = uint8_t((2 * b) & 15);
+                const uint8_t hi = uint8_t((2 * b + 1) & 15);
+                r1[b] = uint8_t(lo | (hi << 4));
+            }
+        }
+        // Extra row 2: extreme negative codes (-127 / nibble 0 = -8) and positive codes (+127 / nibble 15 = +7)
+        uint8_t* r2 = rows.data() + (base_rows + 2) * size_t(rb);
+        for (int g = 0; g < kvq::kGroups; ++g) {
+            const uint16_t sc = kvq::float_to_half(g == 0 ? 512.0f : -0.00390625f);
+            std::memcpy(r2 + so + 2 * g, &sc, 2);
+        }
+        if (mode == kvq::kQ8) {
+            for (int j = 0; j < kLatent; ++j) r2[j] = uint8_t(int8_t((j & 1) ? 127 : -127));
+        } else {
+            for (int b = 0; b < kLatent / 2; ++b) r2[b] = uint8_t((b & 1) ? 0x0Fu : 0xF0u);
+        }
+
+        const size_t total_rows = base_rows + extra_rows;
+        int mismatches = 0;
+        for (size_t r = 0; r < total_rows; ++r) {
+            const uint8_t* row = rows.data() + r * size_t(rb);
+            // Phase 3: 128 threads, each extracts 4 consecutive features in group g = tid >> 3
+            for (int tid = 0; tid < 128; ++tid) {
+                const int g = tid >> 3;
+                uint16_t sc_bits = 0;
+                std::memcpy(&sc_bits, row + so + 2 * g, 2);
+                const float dg = kvq::half_to_float(sc_bits);
+                float unpacked[4];
+                if (mode == kvq::kQ8) {
+                    uint32_t w = 0;
+                    std::memcpy(&w, row + tid * 4, 4);
+                    unpacked[0] = kvq::q8_value(int8_t(w & 0xFFu), dg);
+                    unpacked[1] = kvq::q8_value(int8_t((w >> 8) & 0xFFu), dg);
+                    unpacked[2] = kvq::q8_value(int8_t((w >> 16) & 0xFFu), dg);
+                    unpacked[3] = kvq::q8_value(int8_t(w >> 24), dg);
+                } else {
+                    uint16_t w16 = 0;
+                    std::memcpy(&w16, row + tid * 2, 2);
+                    const uint32_t w = w16;
+                    unpacked[0] = kvq::q4_value(int(w & 15u), dg);
+                    unpacked[1] = kvq::q4_value(int((w >> 4) & 15u), dg);
+                    unpacked[2] = kvq::q4_value(int((w >> 8) & 15u), dg);
+                    unpacked[3] = kvq::q4_value(int((w >> 12) & 15u), dg);
+                }
+                for (int k = 0; k < 4; ++k) {
+                    const int j = 4 * tid + k;
+                    if (g != j / kvq::kGroup) ++mismatches;
+                    const float ref = kvq::dequant(row, mode, j);
+                    if (float_bits(unpacked[k]) != float_bits(ref)) ++mismatches;
+                }
+            }
+            // Phase 1: 32 lanes x 16 groups, d = lane + 32 * k
+            for (int k = 0; k < kvq::kGroups; ++k) {
+                uint16_t sc_bits = 0;
+                std::memcpy(&sc_bits, row + so + 2 * k, 2);
+                const float dk = kvq::half_to_float(sc_bits);
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int d = lane + 32 * k;
+                    float xval;
+                    if (mode == kvq::kQ8) {
+                        xval = kvq::q8_value(int8_t(row[d]), dk);
+                    } else {
+                        const uint8_t b = row[d >> 1];
+                        xval = kvq::q4_value((d & 1) ? (b >> 4) : (b & 15), dk);
+                    }
+                    if (float_bits(xval) != float_bits(kvq::dequant(row, mode, d))) ++mismatches;
+                }
+            }
+        }
+        CHECK(mismatches == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -413,6 +523,7 @@ int main() {
     test_roundtrip_idempotence();
     test_elastic();
     test_cli();
+    test_phase3_vector_unpack();
     if (failures) { std::fprintf(stderr, "strata-glm-kv-quant-test: %d FAILED\n", failures); return 1; }
     std::printf("strata-glm-kv-quant-test: all checks passed\n");
     return 0;
