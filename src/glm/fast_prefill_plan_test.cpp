@@ -497,13 +497,21 @@ void section_lowmem_and_chunk_iq(const std::string& vectors, const std::string& 
         const auto r100_old8 = wq2.plan_tiered(100800, kCap24, false, 8, 0);
         check(r100_old8.ok && r100_old8.iq_chunk == 0 && r100_old8.tier == "lowmem_v2_min" && r100_old8.passes.size() == 10,
               "24GB Q2 100K (old DLL, max_passes=8): best-over-passes still picks 10-pass Tier 1b (not 50)");
-        // 100K & 128K Q2 with chunk_iq: Tier 2 (chunk_iq_c16) succeeds within max_passes=8
+        // 100K & 128K Q2 with chunk_iq: Tier 2 succeeds within max_passes=8.  With a chunk-IQ DLL the auto rule takes
+        // the fewest passes among the fitting tiers (ties keep tier order), so chunk_iq_c8 (moe_weights halved, a wider
+        // pass) wins over chunk_iq_c16 here; the forced c16 plan is checked alongside to pin why.
         const auto r100_new = wq2.plan_tiered(100800, kCap24, true, 8, 0);
-        check(r100_new.ok && r100_new.iq_chunk == 16 && r100_new.tier == "chunk_iq_c16" && r100_new.passes.size() <= 4,
-              "24GB Q2 100K (chunk_iq DLL): chunk_iq_c16, " + std::to_string(r100_new.passes.size()) + " passes");
+        const auto r100_c16 = wq2.plan_tiered(100800, kCap24, true, 8, 16);
+        check(r100_new.ok && r100_new.iq_chunk == 8 && r100_new.tier == "chunk_iq_c8" && r100_new.passes.size() == 2 &&
+                  r100_c16.ok && r100_c16.passes.size() == 3 && r100_new.need_bytes <= kCap24,
+              "24GB Q2 100K (chunk_iq DLL): chunk_iq_c8, " + std::to_string(r100_new.passes.size()) +
+                  " passes (forced c16: " + std::to_string(r100_c16.passes.size()) + ")");
         const auto r128_new = wq2.plan_tiered(131072, kCap24, true, 8, 0);
-        check(r128_new.ok && r128_new.iq_chunk == 16 && r128_new.tier == "chunk_iq_c16" && r128_new.passes.size() <= 5,
-              "24GB Q2 128K (chunk_iq DLL): chunk_iq_c16, " + std::to_string(r128_new.passes.size()) + " passes");
+        const auto r128_c16 = wq2.plan_tiered(131072, kCap24, true, 8, 16);
+        check(r128_new.ok && r128_new.iq_chunk == 8 && r128_new.tier == "chunk_iq_c8" && r128_new.passes.size() == 3 &&
+                  r128_c16.ok && r128_c16.passes.size() == 4 && r128_new.need_bytes <= kCap24,
+              "24GB Q2 128K (chunk_iq DLL): chunk_iq_c8, " + std::to_string(r128_new.passes.size()) +
+                  " passes (forced c16: " + std::to_string(r128_c16.passes.size()) + ")");
         // 128K Q2 without chunk_iq: Tier 0 cannot fit at all, Tier 1 (lowmem_v2_min) fits!
         const auto r128_t0 = wq2.plan(131072, kCap24, layout_options_v2());
         const auto r128_t1 = wq2.plan_tiered(131072, kCap24, false, 8, 0);
@@ -520,8 +528,11 @@ void section_lowmem_and_chunk_iq(const std::string& vectors, const std::string& 
         const auto r128 = w.plan_tiered(131072, kCap16, true, 8, 0);
         check(r16.ok && r16.iq_chunk == 16 && r16.tier == "chunk_iq_c16" && r16.passes.size() == 1 && r16.need_bytes <= kCap16,
               std::string("16GB ") + tag + " 16K: chunk_iq_c16, 1 pass, need " + std::to_string(r16.need_bytes));
-        check(r32.ok && r32.iq_chunk == 16 && r32.tier == "chunk_iq_c16" && r32.passes.size() == 2 && r32.need_bytes <= kCap16,
-              std::string("16GB ") + tag + " 32K: chunk_iq_c16, 2 passes, need " + std::to_string(r32.need_bytes));
+        // 32K: chunk_iq_c16 needs 2 passes, chunk_iq_c8 fits in 1, so the fewest-passes rule takes c8.
+        const auto r32_c16 = w.plan_tiered(32768, kCap16, true, 8, 16);
+        check(r32.ok && r32.iq_chunk == 8 && r32.tier == "chunk_iq_c8" && r32.passes.size() == 1 && r32.need_bytes <= kCap16 &&
+                  r32_c16.ok && r32_c16.passes.size() == 2,
+              std::string("16GB ") + tag + " 32K: chunk_iq_c8, 1 pass (forced c16: 2), need " + std::to_string(r32.need_bytes));
         check(r128.ok && r128.iq_chunk == 8 && r128.tier == "chunk_iq_c8" && r128.passes.size() == 8 && r128.need_bytes <= kCap16,
               std::string("16GB ") + tag + " 128K: chunk_iq_c8, 8 passes, need " + std::to_string(r128.need_bytes));
         // Check moe_weights halved for C=8

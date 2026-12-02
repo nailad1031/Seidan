@@ -35,6 +35,14 @@ class ExpertArena;
 class V100Tier;       // include/strata/glm/v100_tier.hpp
 struct PrefixImage;   // include/strata/glm/prefix_image.hpp (GLMNEXT-1 P0)
 
+/// export_prefix's options.  native_kv: with a q8 / q4 latent cache, the latent rows are
+/// copied as stored (mla/<L>/latent u8 [n, row_bytes] + meta kv_cache_quant / latent_row_bytes / latent_format; an
+/// in-memory image: prefix_image_write refuses it); a later import is bit exact.  No effect on an fp16 engine (the
+/// image is byte for byte the 2-argument export's).  Default: the F16 image (files, prefix_bench, glmnext).
+struct PrefixExportOptions {
+    bool native_kv = false;
+};
+
 struct EngineOptions {
     int device = -1;               ///< CUDA device (-1: highest compute capability >= 7.0, then largest VRAM)
     int64_t context = 4096;        ///< positions in the MLA / indexer caches (multiple of 4)
@@ -366,10 +374,19 @@ public:
     /// layer-major prefill's state): reset, then the KDA states / conv histories, the MLA latent + DSA pooled rows,
     /// the raw key / gate tail, the NextN cache and hprev are copied in; pos = mpos = n, nothing pending. The image's
     /// logits (if any) are the caller's to sample from. Public calls must be serialized like every other one.
+    /// also a native q8 / q4 image (export_prefix with PrefixExportOptions::native_kv) of the engine's own
+    /// mode, bit exact.  A malformed format tag (also a duplicated or invalid kv_in_place, or kv_in_place together with
+    /// the native keys), a kv_in_place image (accepted only from the engine's own fast prefill call) or a native image
+    /// that does not fit (another mode, row bytes, shape, a bad row) is refused before any side effect: the resident
+    /// sequence and the prompt-end snapshot stay.  Any
+    /// failure after the first copy returns only once every copy from `image` has completed.
     bool import_prefix(const PrefixImage& image, std::string& err);
     /// The current text prompt boundary (after prefill(), no pending NextN rows) in the same layout, plus the last
     /// logits; the caller sets meta tokens_sha256 before writing it.
     bool export_prefix(PrefixImage& image, std::string& err);
+    /// the same with options (PrefixExportOptions::native_kv).  On any failure the image is left empty and
+    /// every queued copy into it has completed (no DMA into a freed buffer).
+    bool export_prefix(PrefixImage& image, std::string& err, const PrefixExportOptions& opt);
     /// GLMNEXT-26 gamma0 (EngineOptions::fast_prefill, opt-in): a text prompt of n tokens from position 0 through the fast
     /// prefill DLL - the planner's passes and program, the tail of the expert cache's segment 0 lent (fast_lend), the
     /// DLL run on its thread (*stop reaches its STOP cell), the span taken back and re-warmed (fast_return), the sink's
@@ -392,6 +409,14 @@ public:
     /// GLMNEXT-83 WP2: what open did with EngineOptions::fast_prefill - requested, on, skipped (optional=1 and a soft
     /// failure: the engine runs without the DLL) and the failing class / stage / code / os_error.  OFF: all default.
     FastPrefillStatus fast_prefill_status() const;
+    /// A fast prefill call ended without a drain proof (route "broken", reason no_drain_proof): the DLL's workers or
+    /// streams may still use the lent span, the arena's blobs, the staging cells, the weights or the call's records.
+    /// The engine then refuses every call - each public entry that could touch the GPU, the expert cache or those
+    /// records checks first, before any side effect (fast_entry_refused): reset() does nothing, set_knob / set_switch
+    /// and the passes return false - and ~Engine synchronizes and frees nothing (the expert arena is told to keep
+    /// its memory).  The process that owns it should report the request and end without the usual teardown (the serve
+    /// prints its ERR, flushes and calls std::_Exit).  false while fast prefill is off.
+    bool fast_quarantined() const noexcept;
     /// GLMNEXT-85 Option B1 (opt-in; the serve's --fast-prefill-vision-full 1): an image prompt of n tokens from position
     /// 0 through the DLL's p2_prefix_run_borrowed_img_v1 - the rows replace the token embedding at their positions inside
     /// the DLL (before the HC streams and the NextN cache read it), as prefill_images does here.  Refused before anything

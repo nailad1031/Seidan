@@ -17,6 +17,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,33 @@ DEFAULT_SETTINGS_PATH = CONFIG_DIR / "user_settings.default.json"
 ACTIVE_CONFIG_PATH = CONFIG_DIR / "runtime-active.json"
 
 FASTPF_DLL_SHA256 = "09827689c290ff69c713b768ffdee166561b966beef9ffba0112b485b34ea778"
+
+def _load_vram_guard():
+    path = ROOT / "serve" / "vram_guard.py"
+    spec = importlib.util.spec_from_file_location("_seidan_vram_guard", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_VRAM_GUARD = _load_vram_guard()
+KDA_GRAPH_KEY = _VRAM_GUARD.KDA_GRAPH_KEY
+KDA_GRAPH_ALIASES = _VRAM_GUARD.KDA_GRAPH_ALIASES
+HEADROOM_MIB = _VRAM_GUARD.HEADROOM_MIB
+vram_headroom_low = _VRAM_GUARD.vram_headroom_low
+
+PRESET_FIELDS = ("model_key", "context", "kv_cache_quant", "max_batch", "cache_gib")
+PRESET_RULE_VERSION = 1
+PRESET_PROFILES = ("standard", "speed")
+REFERENCE_VRAM_MIB = 32607
+REFERENCE_FREE_MIB = {"iq3": 1703.4, "iq2": 3090.0}
+VERIFIED_32G_FP16_B2048_CACHE = 12.5
+REFERENCE_MARGIN_MIB = HEADROOM_MIB + 128 + 4
+CACHE_32G = {"standard": {"iq3": 12.5, "iq2": 14.25}, "speed": {"iq3": 14.0, "iq2": 15.25}}
+CACHE_24G = {"iq3": 8.0, "iq2": 9.0}
+CACHE_32G_FLOOR = {"fp16": {"iq3": 9.25, "iq2": 8.75}, "q8": {"iq3": 12.5, "iq2": 12.0}}
 
 MODEL_SPECS = {
     "iq2": {
@@ -54,6 +82,9 @@ MODEL_SPECS = {
 DEFAULT_SETTINGS: dict[str, Any] = {
     "schema_version": 1,
     "hardware_calibrated": False,
+    "preset_origin": "manual",
+    "auto_profile": None,
+    "kda_graph_keyed": "auto",
     "model_key": "iq2",
     "model_source": "huihui",
     "context": 262144,
@@ -85,7 +116,7 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def load_settings() -> dict[str, Any]:
+def load_settings(gpus: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     base = dict(DEFAULT_SETTINGS)
     for candidate in (DEFAULT_SETTINGS_PATH, SETTINGS_PATH):
         if candidate.is_file():
@@ -95,12 +126,25 @@ def load_settings() -> dict[str, Any]:
                     base.update(loaded)
             except Exception as exc:
                 print(f"[WARN] 設定ファイル読み込み警告 ({candidate.name}): {exc}")
+    if base.get("preset_origin") == "auto":
+        primary = select_primary_gpu(detect_gpus() if gpus is None else gpus)
+        if not matching_auto_profile(base, primary):
+            mark_manual(base)
+    else:
+        mark_manual(base)
     return base
 
 
 def save_settings(cfg: dict[str, Any]) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    SETTINGS_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CONFIG_DIR, delete=False)
+    staged = Path(stream.name)
+    try:
+        with stream:
+            stream.write(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+        staged.replace(SETTINGS_PATH)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def filter_visible_gpus(gpus: list[dict[str, Any]], cuda_visible: str | None = None) -> list[dict[str, Any]]:
@@ -181,9 +225,9 @@ def detect_gpus() -> list[dict[str, Any]]:
             except Exception:
                 vram_mib = 0
             try:
-                free_vram_mib = int(float(parts[4])) if has_free else vram_mib
-            except Exception:
-                free_vram_mib = vram_mib
+                free_vram_mib = int(parts[4]) if has_free else None
+            except ValueError:
+                free_vram_mib = None
             try:
                 idx_int = int(parts[0])
             except Exception:
@@ -497,10 +541,7 @@ def build_runtime_config(settings: dict[str, Any], gpus: list[dict[str, Any]] | 
         kv_cache_quant = "fp16"
     prefix_cache_args, prefix_cache_note = resolve_prefix_cache(settings)   # GLMNEXT-32 (float GiB, auto-pin)
     primary_gpu = select_primary_gpu(gpus)
-    # 16GB/24GB GPUs benefit strongly from --max-batch 256 (frees ~2.8 GiB scratch for FastPF & expert cache).
-    default_max_batch = 256 if (primary_gpu is not None and primary_gpu.get("vram_mib", 32768) < 28000) else 2048
-    raw_mb = int(settings.get("max_batch", 0) or 0)
-    max_batch = raw_mb if raw_mb > 0 else default_max_batch
+    max_batch = effective_max_batch(settings, primary_gpu)
     v100_experts = resolve_v100_experts(settings.get("v100_experts", "auto"), gpus)
     use_fastpf, fastpf_dll, fastpf_note = resolve_fast_prefill(settings.get("fast_prefill", "auto"), model_key, gpus)
     if use_fastpf and context < 8192:
@@ -600,6 +641,26 @@ def build_runtime_config(settings: dict[str, Any], gpus: list[dict[str, Any]] | 
         "SEIDAN_TOKEN_PF": "3,6",
     }
 
+    kda_setting = settings.get("kda_graph_keyed", "auto")
+    env_defaults: dict[str, str] = {}
+    if kda_setting in ("on", "off"):
+        env_map[KDA_GRAPH_KEY] = "1" if kda_setting == "on" else "0"
+    elif is_cc_120(primary_gpu) and not (model_key == "iq3" and kv_cache_quant == "fp16"):
+        env_defaults[KDA_GRAPH_KEY] = "1"
+    inherited_kda = next((key for key in KDA_GRAPH_ALIASES if key in os.environ), None)
+    if KDA_GRAPH_KEY in env_map:
+        kda_note = f"{str(kda_setting).upper()} (settings)"
+    elif inherited_kda is not None:
+        value = os.environ[inherited_kda]
+        if value == "1":
+            kda_note = f"ON ({inherited_kda})"
+        elif value in ("0", ""):
+            kda_note = f"OFF ({inherited_kda})"
+        else:
+            kda_note = f"INVALID ({inherited_kda})"
+    else:
+        kda_note = "ON (launcher default)" if env_defaults else "OFF (engine default)"
+
     sampling: dict[str, Any] = {
         "temperature": float(settings.get("temperature", 1.0)),
         "top_p": float(settings.get("top_p", 0.95)),
@@ -633,6 +694,8 @@ def build_runtime_config(settings: dict[str, Any], gpus: list[dict[str, Any]] | 
         "status_expose_tail": False,
     }
 
+    if env_defaults:
+        runtime_cfg["env_defaults"] = env_defaults
     if settings.get("api_key"):
         runtime_cfg["api_key"] = str(settings["api_key"])
     if settings.get("allow_unauthenticated_lan") is True:
@@ -658,6 +721,7 @@ def build_runtime_config(settings: dict[str, Any], gpus: list[dict[str, Any]] | 
         "fastpf": fastpf_note,
         "vision": vision_note,
         "prefix_cache": prefix_cache_note,
+        "kda": kda_note,
     }
     return runtime_cfg, notes
 
@@ -761,22 +825,223 @@ def run_diagnostics(settings: dict[str, Any]) -> int:
     return 0 if issues == 0 else 1
 
 
+def is_cc_120(primary_gpu: dict[str, Any] | None) -> bool:
+    return primary_gpu is not None and (primary_gpu.get("cc_major"), primary_gpu.get("cc_minor")) == (12, 0)
+
+
+def mark_manual(settings: dict[str, Any]) -> None:
+    settings.update(preset_origin="manual", auto_profile=None)
+
+
+def matching_auto_profile(settings: dict[str, Any], primary_gpu: dict[str, Any] | None) -> bool:
+    profile = settings.get("auto_profile")
+    return (
+        settings.get("preset_origin") == "auto"
+        and isinstance(profile, dict)
+        and profile.get("rule_version") == PRESET_RULE_VERSION
+        and profile.get("profile") in PRESET_PROFILES
+        and primary_gpu is not None
+        and bool(primary_gpu.get("uuid"))
+        and profile.get("gpu_uuid") == primary_gpu["uuid"]
+        and profile.get("vram_mib") == primary_gpu.get("vram_mib")
+        and all(key in profile and profile[key] == settings.get(key) for key in PRESET_FIELDS)
+    )
+
+
+def record_auto_profile(settings: dict[str, Any], profile: str, primary_gpu: dict[str, Any] | None) -> None:
+    if not primary_gpu or not primary_gpu.get("uuid") or not primary_gpu.get("vram_mib"):
+        mark_manual(settings)
+        return
+    settings.update(preset_origin="auto", auto_profile={
+        "rule_version": PRESET_RULE_VERSION,
+        "profile": profile,
+        **{key: settings[key] for key in PRESET_FIELDS},
+        "gpu_uuid": primary_gpu["uuid"],
+        "vram_mib": primary_gpu["vram_mib"],
+    })
+
+
+def effective_max_batch(settings: dict[str, Any], primary_gpu: dict[str, Any] | None) -> int:
+    default = 256 if primary_gpu is not None and primary_gpu.get("vram_mib", 32768) < 28000 else 2048
+    configured = int(settings.get("max_batch", 0) or 0)
+    return configured if configured > 0 else default
+
+
+def _kv_budget_gib(ctx: int, kv: str) -> float:
+    # Retain the existing allocator's approximate KV costs at the legacy tier boundaries.
+    return round(ctx / 262144 * {"fp16": 3.43, "q8": 1.82, "q4": 1.08}[kv], 2)
+
+
+def _base_budget_gib(model: str, max_batch: int, gpu: dict[str, Any]) -> float:
+    base = 11.64 if model == "iq3" else 10.63
+    if not is_fastpf_gpu_supported(gpu):
+        base -= 0.70
+    if max_batch <= 128:
+        return base - 0.28
+    if max_batch <= 256:
+        return base
+    # Legacy tier estimates. Above B2048, allow for increasing scratch instead of assuming B2048 size.
+    return base + 2.80 * max(1.0, max_batch / 2048)
+
+
+def _measured_32g(gpu: dict[str, Any] | None) -> bool:
+    return is_cc_120(gpu) and gpu.get("vram_mib", 0) >= 32000
+
+
+def _reference_peak_mib(model: str, kv: str, ctx: int, max_batch: int, cache_gib: float) -> float:
+    # D_ref (display/driver residency immediately before the reference launch) is unmeasured.
+    # Use D_ref=0 for a conservative peak, and give credit only for measured scratch and latent savings.
+    scratch_saved = 2800 if max_batch <= 512 else 1850 if max_batch <= 1024 else 0
+    if max_batch > 2048:
+        scratch_saved = -2800 * (max_batch / 2048 - 1)
+    latent_row = {"fp16": 1024, "q8": 544, "q4": 288}[kv]
+    latent_saved = (1024 * 262144 - latent_row * ctx) * 12 / (1 << 20)
+    return REFERENCE_VRAM_MIB - REFERENCE_FREE_MIB[model] + 1024 * (cache_gib - 12.5) - scratch_saved - latent_saved
+
+
+def _quarter_floor(gib: float) -> float:
+    return math.floor(gib * 4) / 4
+
+
+def budget_limit_gib(model: str, kv: str, ctx: int, max_batch: int, primary_gpu: dict[str, Any] | None) -> float | None:
+    """Installed-VRAM ceiling for this configuration. Live free memory is a separate constraint."""
+    if not primary_gpu or not primary_gpu.get("vram_mib"):
+        return None
+    total = primary_gpu["vram_mib"]
+    if _measured_32g(primary_gpu):
+        peak_without_cache = _reference_peak_mib(model, kv, ctx, max_batch, 0)
+        return max(0.0, _quarter_floor((min(total, REFERENCE_VRAM_MIB) - peak_without_cache - REFERENCE_MARGIN_MIB) / 1024))
+    kv_gib = _kv_budget_gib(ctx, kv)
+    base = _base_budget_gib(model, max_batch, primary_gpu)
+    ceiling = total / 1024 - base - kv_gib
+    if 23000 <= total < 28000:
+        # Keep verified 24GB anchors and exact latent savings (1440 MiB Q8 / 2208 MiB Q4 at 256K).
+        reference_base = _base_budget_gib(model, 256, primary_gpu)
+        scale = ctx / 262144.0
+        exact_saved_gib = {"fp16": 0.0, "q8": 1440.0 / 1024.0, "q4": 2208.0 / 1024.0}.get(kv, 0.0) * scale
+        ctx_saved_gib = max(0.0, _kv_budget_gib(262144, "fp16") - _kv_budget_gib(ctx, "fp16"))
+        ceiling = min(ceiling, _quarter_floor(CACHE_24G[model] + reference_base - base + ctx_saved_gib + exact_saved_gib))
+    return max(0.0, round(ceiling, 6))
+
+
+def _settings_budget(settings: dict[str, Any], primary: dict[str, Any] | None) -> tuple[str, str, int, int]:
+    model = normalize_model_key(settings.get("model_key"))
+    kv = str(settings.get("kv_cache_quant", "fp16")).strip().lower()
+    return model, kv if kv in ("fp16", "q8", "q4") else "fp16", int(settings["context"]), effective_max_batch(settings, primary)
+
+
+def _apply_recalculated_preset(settings: dict[str, Any], replacement: dict[str, Any]) -> None:
+    settings.update({key: replacement[key] for key in (*PRESET_FIELDS, "preset_origin", "auto_profile")})
+
+
+def enforce_vram_budget(settings: dict[str, Any], gpus: list[dict[str, Any]]) -> bool:
+    """Validate provenance and keep saved cache settings within the installed-VRAM ceiling."""
+    primary = select_primary_gpu(gpus)
+    is_auto = matching_auto_profile(settings, primary)
+    if not is_auto:
+        mark_manual(settings)
+    limit = budget_limit_gib(*_settings_budget(settings, primary), primary)
+    cache = float(settings["cache_gib"])
+    if not math.isfinite(cache) or not 0 < cache <= 1024:
+        print("[VRAM] Cache は 0 より大きく 1024 以下の数を指定してください。")
+        return False
+    if limit is None or cache <= limit:
+        return True
+    if is_auto:
+        replacement, message = recommend_settings_for_hardware(
+            settings, gpus, profile=settings["auto_profile"]["profile"], selected_model=settings["model_key"],
+        )
+        if replacement["cache_gib"] <= budget_limit_gib(*_settings_budget(replacement, primary), primary):
+            _apply_recalculated_preset(settings, replacement)
+            print(f"[VRAM] 自動プリセットを再計算しました（Cache {cache:g} GiB は搭載 VRAM の予算超過）。\n{message}")
+            return True
+    safe_cache = _quarter_floor(limit)
+    if safe_cache <= 0:
+        print("[VRAM] キャッシュを確保できません。モデル、KV、コンテキストまたは max_batch を見直してください。")
+        return False
+    settings["cache_gib"] = safe_cache
+    if is_auto:
+        record_auto_profile(settings, settings["auto_profile"]["profile"], primary)
+    print(f"[VRAM] 搭載 VRAM の予算に合わせて Cache を {cache:g} → {safe_cache:g} GiB に下げました。")
+    return True
+
+
+def _free_vram_mib(primary: dict[str, Any]) -> int | float | None:
+    free = primary.get("free_vram_mib")
+    return free if isinstance(free, (int, float)) and 0 <= free <= primary.get("vram_mib", 0) else None
+
+
+def apply_launch_vram_gate(settings: dict[str, Any], primary: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Apply transient VRAM pressure to the runtime configuration only."""
+    if not primary:
+        return settings
+    model, kv, ctx, batch = _settings_budget(settings, primary)
+    cache = float(settings["cache_gib"])
+    free = _free_vram_mib(primary)
+    total = primary.get("vram_mib", 0)
+    is_auto = matching_auto_profile(settings, primary)
+    safe_cache = cache
+    if _measured_32g(primary) and settings.get("model_source", "huihui") == "huihui":
+        verified_baseline = VERIFIED_32G_FP16_B2048_CACHE if (kv == "fp16" and batch == 2048) else None
+        if free is None:
+            if verified_baseline is not None and cache > verified_baseline:
+                safe_cache = verified_baseline
+                print("[VRAM] 起動前の空き VRAM を取得できません。32GB のキャッシュ増量は保留します。")
+            elif verified_baseline is None and is_auto:
+                safe_cache = min(cache, VERIFIED_32G_FP16_B2048_CACHE)
+                print("[VRAM] 起動前の空き VRAM を取得できません。32GB のキャッシュ増量は保留します。")
+        else:
+            required = _reference_peak_mib(model, kv, ctx, batch, cache) + REFERENCE_MARGIN_MIB
+            if free < required:
+                target_cache = _quarter_floor(cache - (required - free) / 1024)
+                floor = CACHE_32G_FLOOR.get(kv, {}).get(model, 0.25)
+                if target_cache < floor and is_auto:
+                    print(
+                        f"[VRAM] 空き {free:g} MiB では {kv.upper()} の FastPF キャッシュ下限 {floor:g} GiB を確保できません。\n"
+                        "       他の GPU アプリを終了するか、[Z] 自動再判定 / [6] Cache 変更 / 短いコンテキストを選択してください。"
+                    )
+                    return None
+                print(f"[VRAM] 起動前の空き {free:g} MiB / 設定時の保守見積 {required:.0f} MiB。")
+                if verified_baseline is not None:
+                    # Do not derate below the v0.2.0 verified 12.5 GiB baseline (reference Fmin already includes desktop D_ref).
+                    if not is_auto and cache <= verified_baseline:
+                        safe_cache = cache
+                    else:
+                        safe_cache = max(target_cache, min(cache, verified_baseline))
+                else:
+                    safe_cache = target_cache
+    elif free is not None and 23000 <= total < 28000:
+        required = (_base_budget_gib(model, batch, primary) - 1.50 + _kv_budget_gib(ctx, kv) + cache) * 1024
+        if free < required:
+            # For 24GB presets, allow at most one quarter-GiB transient derating and warn without refusing launch.
+            derated = round(CACHE_24G[model] - 0.25, 8)
+            safe_cache = max(min(cache, derated), round(cache - 0.25, 8)) if cache > derated else cache
+            print(f"[VRAM] 24GB 帯の空き {free:g} MiB が起動時目安 {required:.0f} MiB を下回っています（警告のみで起動継続）。")
+    if safe_cache <= 0:
+        print("[VRAM] 起動前の空き VRAM がキャッシュの最小予算を下回っています。")
+        return None
+    if safe_cache < cache:
+        print(f"[VRAM] 今回の起動のみ Cache を {cache:g} → {safe_cache:g} GiB に下げました。")
+        return {**settings, "cache_gib": safe_cache}
+    return settings
+
+
 def recommend_settings_for_hardware(
     settings: dict[str, Any],
     gpus: list[dict[str, Any]] | None = None,
     *,
     preserve_ready_model: bool = True,
+    profile: str = "standard",
+    selected_model: str | None = None,
+    total_ram_gib: float | None = None,
+    pack_status=None,
 ) -> tuple[dict[str, Any], str]:
-    """Fast-Prefill-first VRAM allocator:
-    1) Reserve base model/CUDA/WDDM footprint + Fast Prefill expert cache floor FIRST (on CC >= 8.0)
-       so Fast Prefill is guaranteed usable;
-    2) Choose the best (context, kv_cache_quant) that fits the remaining VRAM AND stays within
-       Fast Prefill's <= 8-pass budget.
-    """
+    """Choose the model and reserve FastPF cache before allocating the legacy tiers' KV budget."""
     if gpus is None:
         gpus = detect_gpus()
     primary = select_primary_gpu(gpus)
-    tot_ram, _ = detect_memory_gib()
+    tot_ram = detect_memory_gib()[0] if total_ram_gib is None else total_ram_gib
+    pack_status = pack_ready_status if pack_status is None else pack_status
     updated = dict(settings)
     updated["hardware_calibrated"] = True
     updated["fast_prefill"] = "auto"
@@ -790,14 +1055,17 @@ def recommend_settings_for_hardware(
         updated["kv_cache_quant"] = "q8"
         updated["cache_gib"] = 4.2
         updated["max_batch"] = 256
-        if preserve_ready_model:
-            if pack_ready_status(cur_mk, cur_src)[0]:
+        if selected_model is not None:
+            updated["model_key"] = selected_model
+        elif preserve_ready_model:
+            if pack_status(cur_mk, cur_src)[0]:
                 updated["model_key"] = cur_mk
             else:
                 alt_mk = "iq3" if cur_mk == "iq2" else "iq2"
-                updated["model_key"] = alt_mk if pack_ready_status(alt_mk, cur_src)[0] else rec_mk
+                updated["model_key"] = alt_mk if pack_status(alt_mk, cur_src)[0] else rec_mk
         else:
             updated["model_key"] = rec_mk
+        mark_manual(updated)
         return updated, "[警告] 対応 GPU (CC >= 7.0) が未検出のため安全プリセット (128K / KV: Q8 / Cache 4.2 GiB) を設定しました。"
 
     vram_mib = int(primary.get("vram_mib", 0))
@@ -809,9 +1077,11 @@ def recommend_settings_for_hardware(
 
     # Step 0: Determine target model_key (preserving already-downloaded model when preserve_ready_model=True)
     ideal_mk = "iq3" if vram_mib >= 23000 else "iq2"
-    if preserve_ready_model:
-        ideal_ready = pack_ready_status(ideal_mk, cur_src)[0]
-        cur_ready = pack_ready_status(cur_mk, cur_src)[0]
+    if selected_model is not None:
+        chosen_mk = selected_model
+    elif preserve_ready_model:
+        ideal_ready = pack_status(ideal_mk, cur_src)[0]
+        cur_ready = pack_status(cur_mk, cur_src)[0]
         if cur_ready and (not ideal_ready or cur_mk != ideal_mk):
             chosen_mk = cur_mk
             if cur_mk != ideal_mk:
@@ -820,30 +1090,20 @@ def recommend_settings_for_hardware(
             chosen_mk = ideal_mk
         else:
             alt_mk = "iq2" if ideal_mk == "iq3" else "iq3"
-            chosen_mk = alt_mk if pack_ready_status(alt_mk, cur_src)[0] else ideal_mk
+            chosen_mk = alt_mk if pack_status(alt_mk, cur_src)[0] else ideal_mk
     else:
         chosen_mk = ideal_mk
     updated["model_key"] = chosen_mk
 
-    # Step 1: Reserve base model + runtime overhead + Fast Prefill cache FIRST.
-    # Base fixed allocations (resident weights + KDA + DSA raw + batch=256 scratch + WDDM/CUDA/FastPF reserve):
-    #   IQ2 (batch=256): ~7.13 GiB alloc + ~3.50 GiB Windows WDDM/CUDA/FastPF reserve = 10.63 GiB
-    #   IQ3 (batch=256): ~8.14 GiB alloc + ~3.50 GiB Windows WDDM/CUDA/FastPF reserve = 11.64 GiB
-    #   batch=2048 adds ~2.80 GiB scratch (used only on >= 28 GB GPUs);
-    #   batch=128 saves ~0.28 GiB scratch (used on 16 GB IQ3 to keep >= 512 MiB FastPF reserve).
-    base_b256_gib = 11.64 if chosen_mk == "iq3" else 10.63
-    if not fastpf_capable:
-        # Non-FastPF GPUs (V100 / RTX 20 / H100): no FastPF DLL module (~195 MiB) or 512 MiB FastPF reserve
-        base_b256_gib -= 0.70
-    if vram_mib >= 28000:
-        max_batch = 2048
-        base_gib = base_b256_gib + 2.80
-    elif vram_mib < 19000 and chosen_mk == "iq3":
-        max_batch = 128
-        base_gib = base_b256_gib - 0.28
-    else:
-        max_batch = 256
-        base_gib = base_b256_gib
+    # Step 1: Reserve the model/runtime footprint and the tier's Fast Prefill cache.
+    max_batch = 2048 if vram_mib >= 28000 else 128 if vram_mib < 19000 and chosen_mk == "iq3" else 256
+    base_gib = _base_budget_gib(chosen_mk, max_batch, primary)
+    promoted = _measured_32g(primary) and cur_src == "huihui" and _free_vram_mib(primary) is not None
+    effective_profile = profile if promoted else "standard"
+    if profile == "speed" and not promoted:
+        vram_warn = "\n  [補足] 速度優先は空き VRAM を取得できる 32GB (CC 12.0) の Huihui パック向けです。標準設定を適用します。"
+    elif _measured_32g(primary) and cur_src == "huihui" and not promoted:
+        vram_warn = "\n  [VRAM] 空き VRAM を取得できないため、32GB の増量設定を保留します。"
 
     # 16 GB class GPUs (e.g. RTX 4080/5080) report ~16,303 MiB (~15.92 GiB).
     # Below 15,800 MiB (~15.43 GiB), Fast Prefill's minimum cache + base + KV cannot fit safely.
@@ -861,14 +1121,18 @@ def recommend_settings_for_hardware(
         alloc_note = "Step1 FastPF確保: 不可 (16 GiB クラス未満のため OFF) → Step2 最小構成: 32K / KV: Q4"
     else:
         require_q4_at_128k = False
-        if vram_mib >= 28000:
+        if promoted:
+            tier = "32GB クラス (CC 12.0)"
+            cache_gib = CACHE_32G[effective_profile][chosen_mk]
+            max_fastpf_ctx = 262144
+        elif vram_mib >= 28000:
             tier = "32GB クラス"
             cache_gib = 12.5
             max_fastpf_ctx = 262144
         elif vram_mib >= 23000:
             tier = "24GB クラス"
             # Verified 3-run settings: IQ3=8.0 GiB / IQ2=9.0 GiB -> 256K FP16 + 2-pass FastPF with >1.0 GiB free.
-            cache_gib = 8.0 if chosen_mk == "iq3" else 9.0
+            cache_gib = CACHE_24G[chosen_mk]
             max_fastpf_ctx = 262144
         elif vram_mib >= 19000:
             tier = "20GB クラス"
@@ -883,28 +1147,29 @@ def recommend_settings_for_hardware(
             max_fastpf_ctx = 131072
             require_q4_at_128k = (chosen_mk == "iq3")
 
-        # Step 2: Allocate remaining VRAM to the best (context, kv_cache_quant) within FastPF <= 8-pass range.
+        # Step 2: Choose a KV layout within the same installed-VRAM budget used by the edit and launch paths.
         rem_for_kv_gib = vram_gib - base_gib - cache_gib
-        # Approximate MLA latent + DSA pooled KV VRAM footprints (GiB) per (context, kv_quant)
         candidates = [
-            (262144, "fp16", 3.43),
-            (262144, "q8", 1.82),
-            (131072, "q8", 0.91),
-            (131072, "q4", 0.54),
-            (98304, "q8", 0.68),
-            (65536, "q8", 0.46),
-            (65536, "q4", 0.27),
-            (32768, "q4", 0.14),
+            (262144, "fp16"), (262144, "q8"), (131072, "q8"), (131072, "q4"),
+            (98304, "q8"), (65536, "q8"), (65536, "q4"), (32768, "q4"),
         ]
         chosen_ctx = chosen_kv = chosen_kv_gib = None
-        for ctx_c, kv_c, kv_gib in candidates:
-            if fastpf_capable and ctx_c > max_fastpf_ctx:
-                continue
-            if require_q4_at_128k and ctx_c >= 131072 and kv_c != "q4":
-                continue
-            if kv_gib <= rem_for_kv_gib:
-                chosen_ctx, chosen_kv, chosen_kv_gib = ctx_c, kv_c, kv_gib
-                break
+        if promoted:
+            chosen_ctx = 262144
+            chosen_kv = "q8" if effective_profile == "speed" else "fp16"
+            cache_gib = min(cache_gib, budget_limit_gib(chosen_mk, chosen_kv, chosen_ctx, max_batch, primary))
+            rem_for_kv_gib = vram_gib - base_gib - cache_gib
+            chosen_kv_gib = _kv_budget_gib(chosen_ctx, chosen_kv)
+        else:
+            for ctx_c, kv_c in candidates:
+                if fastpf_capable and ctx_c > max_fastpf_ctx:
+                    continue
+                if require_q4_at_128k and ctx_c >= 131072 and kv_c != "q4":
+                    continue
+                if cache_gib <= budget_limit_gib(chosen_mk, kv_c, ctx_c, max_batch, primary):
+                    chosen_ctx, chosen_kv = ctx_c, kv_c
+                    chosen_kv_gib = _kv_budget_gib(ctx_c, kv_c)
+                    break
 
         if chosen_ctx is None:
             # Defensive fallback: never emit a negative-headroom config.
@@ -913,7 +1178,7 @@ def recommend_settings_for_hardware(
             updated["cache_gib"] = max(1.5, round(max(0.0, vram_gib - base_gib - 0.20), 1))
             updated["max_batch"] = 128
             updated["fast_prefill"] = "off"
-            vram_warn = (
+            vram_warn += (
                 f"\n  [警告] VRAM {vram_gib:.1f} GiB で {chosen_mk.upper()} の Fast Prefill 余裕が不足するため、"
                 "安全側へフォールバック (FastPF OFF / 32K / KV: Q4) しました。"
             )
@@ -933,15 +1198,20 @@ def recommend_settings_for_hardware(
                 f"Step1 {fpf_label} → Step2 搭載VRAM残余 {rem_for_kv_gib:.2f} GiB から "
                 f"{chosen_ctx // 1024}K / KV: {chosen_kv.upper()} (KV目安 {chosen_kv_gib:.2f} GiB) を選択"
             )
-            free_mib = primary.get("free_vram_mib")
-            if isinstance(free_mib, (int, float)) and free_mib >= 0:
-                need_gib = (base_gib - 1.50) + cache_gib + chosen_kv_gib
-                if (float(free_mib) / 1024.0) < need_gib:
-                    vram_warn += (
-                        f"\n  [注意] 現在の空き VRAM は {float(free_mib) / 1024.0:.1f} GiB です"
-                        f"（保存設定は搭載 {vram_gib:.1f} GiB 基準 / 起動時目安 {need_gib:.1f} GiB）。"
-                        "起動前に他の GPU 使用アプリを終了してください。"
-                    )
+            free_mib = _free_vram_mib(primary)
+            need_mib = (_reference_peak_mib(chosen_mk, chosen_kv, chosen_ctx, max_batch, cache_gib) + REFERENCE_MARGIN_MIB
+                        if promoted else ((base_gib - 1.50) + cache_gib + chosen_kv_gib) * 1024)
+            if free_mib is not None and free_mib < need_mib:
+                vram_warn += (
+                    f"\n  [VRAM] 現在の空き {free_mib:.0f} MiB / 起動時目安 {need_mib:.0f} MiB。"
+                    "起動時に空き VRAM を再確認します。"
+                )
+
+    record_auto_profile(updated, effective_profile, primary)
+    profile_note = ""
+    if promoted:
+        profile_note = "速度優先 (Q8+v2_q)" if effective_profile == "speed" else "標準 (FP16)"
+        profile_note = f"\n  プロファイル: {profile_note} | FastPF 想定パス数 1/1/2/4 (16K/32K/128K/256K)"
 
     ram_note = ""
     if tot_ram > 0:
@@ -957,18 +1227,28 @@ def recommend_settings_for_hardware(
         f"  設定  : モデル={updated['model_key'].upper()} | コンテキスト={ctx_k}K ({updated['context']}) | "
         f"KV={updated['kv_cache_quant'].upper()} | VRAM Cache={updated['cache_gib']} GiB | "
         f"max_batch={updated['max_batch']} | FastPF={updated['fast_prefill']}"
-        f"{model_note}{vram_warn}{ram_note}"
+        f"{profile_note}{model_note}{vram_warn}{ram_note}"
     )
     return updated, msg
 
 
 def ensure_hardware_calibrated(settings: dict[str, Any], gpus: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Run first-time hardware auto-recommendation if user_settings.json is absent or not yet calibrated."""
-    if not SETTINGS_PATH.is_file() or not settings.get("hardware_calibrated"):
+    if not settings.get("hardware_calibrated"):
         settings, init_msg = recommend_settings_for_hardware(settings, gpus=gpus, preserve_ready_model=True)
         save_settings(settings)
         print("\n" + init_msg)
     return settings
+
+
+def choose_recommended_settings(settings: dict[str, Any], gpus: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    answer = input("1=標準 (FP16) / 2=速度優先 (Q8+v2_q) [1]: ").strip()
+    if answer not in ("", "1", "2"):
+        print("キャンセルしました。")
+        return settings
+    updated, message = recommend_settings_for_hardware(settings, gpus, profile="speed" if answer == "2" else "standard")
+    print("\n" + message)
+    return updated
 
 
 def edit_settings_menu(settings: dict[str, Any]) -> dict[str, Any]:
@@ -985,20 +1265,21 @@ def edit_settings_menu(settings: dict[str, Any]) -> dict[str, Any]:
         print(f"  [3] Temperature       : {settings['temperature']}  (0 = greedy / 推奨 1.0 or 0.6)")
         print(f"  [4] top_p             : {settings['top_p']}  (0 < top_p <= 1.0)")
         print(f"  [5] top_k             : {settings['top_k']}  (1 .. 64)")
-        print(f"  [6] VRAM Cache (GiB)  : {settings['cache_gib']}  (32GB: 12.5 / 24GB: 8.0-9.0 / 16GB: 3.4-3.8)")
+        print(f"  [6] VRAM Cache (GiB)  : {settings['cache_gib']}  (32GB CC 12.0 標準 IQ3: 12.5 / IQ2: 14.25)")
         print(f"  [7] Host / Port       : {settings['host']}:{settings['port']}")
         print(f"  [8] Fast Prefill      : {settings['fast_prefill']}  (auto / on / off)")
         print(f"  [9] V100 併用         : {settings['v100_experts']}  (auto / 0=OFF / -1=自動充填)")
         print(f"  [V] Vision 画像入力   : {settings['vision_enabled']}  (auto / on / off)")
         print(f"  [K] API キー          : {'設定済み' if settings.get('api_key') else '未設定 (localhost 専用推奨)'}")
-        print("  [Z] システム自動判定 → 推奨設定を適用 (32GB: IQ3/256K/FP16, 24GB: 256K/FP16, 16GB: IQ2=128K/Q8・IQ3=128K/Q4)")
+        print("  [Z] 推奨設定 (標準 / 速度優先)")
         print("  [R] デフォルト設定にリセット")
         print("  [0] メインメニューへ戻る")
         print("=" * 72)
         ch = input("変更する項目を選んでください: ").strip().lower()
         if ch in ("0", ""):
             return settings
-        elif ch == "1":
+        previous = dict(settings)
+        if ch == "1":
             val = input("モデルを選択 (1=IQ2 [高速・省メモリ], 2=IQ3 [高精度]): ").strip()
             if val in ("1", "iq2"):
                 settings["model_key"] = "iq2"
@@ -1009,6 +1290,7 @@ def edit_settings_menu(settings: dict[str, Any]) -> dict[str, Any]:
                 continue
         elif ch == "2":
             print("プリセット: [1] 32K (32768)  [2] 64K (65536)  [3] 96K (98304)  [4] 128K (131072)  [5] 256K (262144)  または数値を直接入力")
+            print("Q8+v2_q の速度優先を選ぶには [Z] を使ってください。")
             val = input("コンテキスト長: ").strip().lower()
             presets = {
                 "1": 32768, "32k": 32768,
@@ -1038,8 +1320,10 @@ def edit_settings_menu(settings: dict[str, Any]) -> dict[str, Any]:
                 print("fp16 / q8 / q4 (または 1/2/3) のいずれかを入力してください。")
                 continue
         elif ch == "z":
-            settings, msg = recommend_settings_for_hardware(settings)
-            print("\n" + msg)
+            updated = choose_recommended_settings(settings)
+            if updated is settings:
+                continue
+            settings = updated
         elif ch == "3":
             try:
                 t = float(input("Temperature (0.0=greedy, 例: 1.0 / 0.7 / 0.6): ").strip())
@@ -1145,6 +1429,19 @@ def edit_settings_menu(settings: dict[str, Any]) -> dict[str, Any]:
         else:
             print("無効な選択です。")
             continue
+        if ch in ("1", "2", "q", "6"):
+            gpus = detect_gpus()
+            primary = select_primary_gpu(gpus)
+            if ch == "1" and settings["model_key"] != previous["model_key"] and matching_auto_profile(previous, primary):
+                replacement, msg = recommend_settings_for_hardware(
+                    settings, gpus, profile=previous["auto_profile"]["profile"], selected_model=settings["model_key"],
+                )
+                _apply_recalculated_preset(settings, replacement)
+                print("[VRAM] モデルの変更に合わせて自動プリセットを再計算しました。")
+                print(msg)
+            if not enforce_vram_budget(settings, gpus):
+                settings = previous
+                continue
         settings["hardware_calibrated"] = True
         save_settings(settings)
         print("[保存完了] config/user_settings.json を更新しました。")
@@ -1267,10 +1564,63 @@ def _append_server_log(path: Path, text: str, *, max_bytes: int = 10 * 1024 * 10
         pass
 
 
+def record_launch_headroom(
+    log: Path, offset: int, saved: dict[str, Any], running: dict[str, Any], gpus: list[dict[str, Any]],
+) -> str | None:
+    """Read only this launch's appended diagnostics and apply one reduction for the next launch."""
+    try:
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            for raw_line in stream:
+                if raw_line.startswith(b"INFO ") and (reason := vram_headroom_low(raw_line.decode("utf-8", "replace"))):
+                    break
+            else:
+                return None
+    except OSError:
+        return None
+    primary = select_primary_gpu(gpus)
+    current = load_settings(gpus)
+    running_cache = float(running["cache_gib"])
+    reduced = round(running_cache - 0.25, 8)
+    floor = 2.6
+    if _measured_32g(primary):
+        model, kv, _, _ = _settings_budget(running, primary)
+        floor = CACHE_32G_FLOOR.get(kv, {}).get(model, floor)
+    elif primary and 23000 <= primary.get("vram_mib", 0) < 28000:
+        floor = CACHE_24G[running["model_key"]] - 0.25
+    warning = f"[VRAM] vram_headroom_low=1 reason={reason}"
+    if reduced < floor:
+        return f"{warning}。FastPF のキャッシュ下限に達しています。"
+    if matching_auto_profile(saved, primary) and current.get("auto_profile") == saved["auto_profile"] and (
+        current.get("model_source") == saved.get("model_source")
+    ):
+        current["cache_gib"] = reduced
+        record_auto_profile(current, saved["auto_profile"]["profile"], primary)
+        save_settings(current)
+        saved.update(cache_gib=reduced, auto_profile=current["auto_profile"])
+        return f"{warning}。次回起動用に Cache を {running_cache:g} → {reduced:g} GiB に下げました。"
+    return f"{warning}。次回起動前に Cache {reduced:g} GiB を検討してください。"
+
+
+def prepare_runtime_settings(settings: dict[str, Any], gpus: list[dict[str, Any]]) -> dict[str, Any] | None:
+    before = dict(settings)
+    if not enforce_vram_budget(settings, gpus):
+        return None
+    if settings != before and SETTINGS_PATH.is_file():
+        save_settings(settings)
+    return apply_launch_vram_gate(settings, select_primary_gpu(gpus))
+
+
 def start_server(settings: dict[str, Any], *, mock: bool = False) -> int:
     gpus = detect_gpus()
+    saved_settings = settings
     if not mock:
-        settings = ensure_hardware_calibrated(settings, gpus=gpus)
+        calibrated = ensure_hardware_calibrated(settings, gpus=gpus)
+        settings.update(calibrated)
+        running = prepare_runtime_settings(settings, gpus)
+        if running is None:
+            return 1
+        settings = running
     model_key = normalize_model_key(settings.get("model_key", "iq2"))
     model_source = str(settings.get("model_source", "huihui")).strip().lower()
     logs_dir = ROOT / "logs"
@@ -1329,11 +1679,17 @@ def start_server(settings: dict[str, Any], *, mock: bool = False) -> int:
     kvq = str(settings.get("kv_cache_quant", "fp16")).upper()
     engine_log_path = Path(runtime_cfg["log"])
     metrics_log_path = Path(runtime_cfg["metrics_jsonl"])
+    try:
+        engine_log_offset = engine_log_path.stat().st_size
+    except FileNotFoundError:
+        engine_log_offset = 0
+    except OSError:
+        engine_log_offset = None
     banner = (
         f"=== Seidan API Server Start [{ts}] ===\n"
         f"  mode={('mock' if mock else 'seidan')} model={runtime_cfg['model_name']} ({model_key.upper()}) "
         f"context={settings['context']} kv={kvq} cache_gib={settings['cache_gib']} "
-        f"v100={notes['v100']} fastpf={notes['fastpf']} vision={notes['vision']} "
+        f"v100={notes['v100']} fastpf={notes['fastpf']} vision={notes['vision']} kda={notes['kda']} "
         f"bind=http://{runtime_cfg['host']}:{runtime_cfg['port']}/v1\n"
         f"  engine_log={engine_log_path} | metrics_jsonl={metrics_log_path}\n"
     )
@@ -1344,7 +1700,7 @@ def start_server(settings: dict[str, Any], *, mock: bool = False) -> int:
     print(f"  コンテキスト  : {settings['context']} tokens ({settings['context'] // 1024}K) | KVキャッシュ: {kvq}")
     print(f"  サンプリング  : temp={runtime_cfg['sampling']['temperature']}, top_p={runtime_cfg['sampling']['top_p']}, top_k={runtime_cfg['sampling']['top_k']}")
     print(f"  V100 / FastPF : V100={notes['v100']} | FastPF={notes['fastpf']}")
-    print(f"  Vision        : {notes['vision']}")
+    print(f"  Vision / KDA  : {notes['vision']} | KDA={notes['kda']}")
     print(f"  Prefix Cache  : {notes.get('prefix_cache', '-')}")
     print(f"  API URL       : http://{runtime_cfg['host']}:{runtime_cfg['port']}/v1")
     print(f"  サーバログ    : {server_log_path}")
@@ -1531,6 +1887,7 @@ def start_server(settings: dict[str, Any], *, mock: bool = False) -> int:
             pass
 
     rc = 1
+    report_headroom = False
     try:
         assert proc.stdout is not None
         for line in proc.stdout:
@@ -1539,17 +1896,27 @@ def start_server(settings: dict[str, Any], *, mock: bool = False) -> int:
             sys.stdout.flush()
             _write_log_chunk(safe_line)
         rc = proc.wait()
+        report_headroom = rc == 0
         end_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         _write_log_chunk(f"[{end_ts}] === Seidan API Server Exited (rc={rc}) ===\n")
     except KeyboardInterrupt:
         # Give serve/server.py (which also receives Console Ctrl+C) up to 10 s for graceful engine & metrics shutdown.
         _stop_child(wait_first_s=10.0)
+        report_headroom = True
         stop_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         _write_log_chunk(f"[{stop_ts}] [STOP] ユーザー操作 (Ctrl+C) によりサーバを終了しました。\n")
         print("\n[停止] ユーザー操作によりサーバを終了しました。")
         return 0
     finally:
         _stop_child(wait_first_s=0.0)
+        if not mock and report_headroom and engine_log_offset is not None:
+            try:
+                headroom_message = record_launch_headroom(engine_log_path, engine_log_offset, saved_settings, settings, gpus)
+                if headroom_message:
+                    print(headroom_message)
+                    _write_log_chunk(headroom_message + "\n")
+            except OSError as exc:
+                print(f"[VRAM] 次回起動用の設定を保存できませんでした ({type(exc).__name__})。")
         if log_fh is not None:
             try:
                 log_fh.close()
@@ -1586,14 +1953,14 @@ def interactive_main() -> int:
         print(f"  選択モデル  : {mk.upper()} ({msrc}) [{mstatus}]")
         print(f"  コンテキスト: {settings['context']} tokens ({settings['context'] // 1024}K) | KV: {kvq} | VRAM Cache: {settings['cache_gib']} GiB")
         print(f"  サンプリング: temperature={settings['temperature']}, top_p={settings['top_p']}, top_k={settings['top_k']}")
-        print(f"  実行モード  : V100={notes['v100']} | FastPF={notes['fastpf']} | Vision={notes['vision']}")
+        print(f"  実行モード  : V100={notes['v100']} | FastPF={notes['fastpf']} | Vision={notes['vision']} | KDA={notes['kda']}")
         print(f"  Prefix Cache: {notes.get('prefix_cache', '-')}")
         print(f"  接続先      : http://{settings['host']}:{settings['port']}/v1")
         print("-" * 72)
         print("  [1] API サーバを起動する")
         print("  [2] 設定を変更する (モデル / コンテキスト長 / KV量子化 / Temperature / VRAM / ポート等)")
         print("  [3] 環境・ハードウェア診断 (GPU / CUDA / RAM / モデル状態)")
-        print("  [Z] システム自動判定 → 推奨設定を自動入力 (GPU VRAM に応じて最適化)")
+        print("  [Z] 推奨設定 (標準 / 速度優先)")
         print("  [0] 終了")
         print("=" * 72)
         choice = input("番号を選択してください [1/2/3/Z/0]: ").strip().lower()
@@ -1606,9 +1973,11 @@ def interactive_main() -> int:
             run_diagnostics(settings)
             input("Enter キーでメニューへ戻ります...")
         elif choice == "z":
-            settings, msg = recommend_settings_for_hardware(settings, gpus=gpus, preserve_ready_model=True)
+            updated = choose_recommended_settings(settings, gpus)
+            if updated is settings:
+                continue
+            settings = updated
             save_settings(settings)
-            print("\n" + msg)
             print("[保存完了] config/user_settings.json を更新しました。")
         elif choice in ("0", "q", "exit"):
             return 0
@@ -1622,19 +1991,22 @@ def main() -> int:
     ap.add_argument("--mock", action="store_true", help="GPU を使わない mock エンジンで起動 (疎通テスト用)")
     ap.add_argument("--check", action="store_true", help="環境・ハードウェア診断を実行して終了")
     ap.add_argument("--auto-recommend", action="store_true", help="GPU VRAM に応じて推奨設定を自動適用・保存して終了")
+    ap.add_argument("--profile", choices=PRESET_PROFILES, default="standard", help="--auto-recommend の設定プロファイル")
+    ap.add_argument("--model", choices=("keep", "auto"), default="keep", help="--auto-recommend のモデル選択")
     ap.add_argument("--generate-config", action="store_true", help="runtime-active.json を生成して終了")
     ap.add_argument("--set", action="append", default=[], help="設定を上書き保存 (例: --set context=131072 --set temperature=0.7)")
     args = ap.parse_args()
 
     settings = load_settings()
     if args.set:
+        explicit = set()
         for kv in args.set:
             if "=" not in kv:
                 ap.error(f"--set は key=value 形式で指定してください: {kv}")
             k, v = kv.split("=", 1)
             k = k.strip()
             v = v.strip()
-            if k not in DEFAULT_SETTINGS:
+            if k not in DEFAULT_SETTINGS or k in ("preset_origin", "auto_profile"):
                 ap.error(f"未知の設定キーです: {k}")
             cur = DEFAULT_SETTINGS[k]
             try:
@@ -1662,18 +2034,35 @@ def main() -> int:
                 val = str(val).strip().lower()
                 if val not in ("fp16", "q8", "q4"):
                     ap.error(f"--set kv_cache_quant={val}: fp16 / q8 / q4 を指定してください")
+            if k == "kda_graph_keyed" and val not in ("auto", "on", "off"):
+                ap.error("--set kda_graph_keyed は auto / on / off を指定してください")
+            if k == "cache_gib" and not (0 < val <= 1024):
+                ap.error("--set cache_gib は 0 より大きく 1024 以下の数を指定してください")
             if k == "port" and not (1024 <= val <= 65535):
                 ap.error(f"--set port={val}: 1024..65535 を指定してください")
             settings[k] = val
+            explicit.add(k)
+        if explicit.intersection((*PRESET_FIELDS, "fast_prefill", "v100_experts")):
+            settings["hardware_calibrated"] = True
+        if explicit.intersection((*PRESET_FIELDS, "model_source")):
+            mark_manual(settings)
+        if explicit.intersection(PRESET_FIELDS) and not enforce_vram_budget(settings, detect_gpus()):
+            return 1
         save_settings(settings)
 
     if args.auto_recommend:
-        settings, msg = recommend_settings_for_hardware(settings, preserve_ready_model=True)
+        settings, msg = recommend_settings_for_hardware(
+            settings, preserve_ready_model=args.model == "keep", profile=args.profile,
+        )
         save_settings(settings)
         print(msg)
         return 0
     if args.generate_config:
-        runtime_cfg, _ = build_runtime_config(settings)
+        gpus = detect_gpus()
+        running = prepare_runtime_settings(settings, gpus)
+        if running is None:
+            return 1
+        runtime_cfg, _ = build_runtime_config(running, gpus=gpus)
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         ACTIVE_CONFIG_PATH.write_text(json.dumps(runtime_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"[OK] Generated {ACTIVE_CONFIG_PATH}")

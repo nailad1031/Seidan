@@ -8,23 +8,32 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 
 namespace strata::glm {
 
 namespace {
+
+inline uint64_t sat_sub_u64(uint64_t a, uint64_t b) noexcept {
+    return a > b ? (a - b) : 0ull;
+}
 
 uint8_t* reserve_bytes(uint64_t bytes) {
 #ifdef _WIN32
@@ -93,6 +102,14 @@ void ExpertArena::close() {
         if (!rs_->joined) { rs_->fail("arena: closed"); rs_->join(); }
         rs_.reset();
     }
+    if (abandoned()) {                                    // a DLL worker may still read the blobs: keep every layer
+        layers_.clear();                                  // (only the bookkeeping goes; base pointers are not freed)
+        moe_.clear();
+        cold_n_.clear();
+        n_expert_ = 0;
+        bytes_ = pinned_bytes_ = 0;
+        return;
+    }
     for (ArenaLayer& l : layers_) {
         if (l.n_pinned > 0) cudaHostUnregister(l.base);
         release(l.base);
@@ -106,12 +123,12 @@ void ExpertArena::close() {
 }
 
 bool ExpertArena::open(const Model& model, int threads, bool pin, std::string& err,
-                       const std::vector<std::pair<int, int>>* cold) {
+                       const std::vector<std::pair<int, int>>* cold, PinBudgetPolicy policy) {
     close();
     if (!reserve(model, err, cold)) return false;
     if (!start_read(model, threads, err)) { close(); return false; }
     if (!wait_read_impl(err, true)) { close(); return false; }
-    if (pin) pin_hot();
+    if (pin) pin_hot(policy);
     return true;
 }
 
@@ -341,7 +358,111 @@ bool ExpertArena::wait_read_impl(std::string& err, bool legacy_poll) {
     return true;
 }
 
-void ExpertArena::pin_hot() {
+uint64_t query_phys_ram_bytes() noexcept {
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) return static_cast<uint64_t>(st.ullTotalPhys);
+    return 0ull;
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && page_size > 0) {
+        return static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+    }
+    return 0ull;
+#endif
+}
+
+PinBudgetResult compute_pin_budget(const char* pin_gib_env, uint64_t phys_ram_bytes,
+                                   PinBudgetPolicy policy) noexcept {
+    PinBudgetResult out{};
+    if (!policy.apply_phys_ram_clamp && policy.reserve_bytes == 0) {
+        // Default (non-host) mode: preserve legacy formula bit-for-bit.
+        const uint64_t budget = (uint64_t) ((pin_gib_env ? std::atof(pin_gib_env) : 74.0) * 1073741824.0);
+        out.raw_cap = budget;
+        out.base_cap = budget;
+        out.effective_budget = budget;
+        out.host_policy_active = false;
+        return out;
+    }
+
+    out.host_policy_active = true;
+    out.env_explicit = (pin_gib_env != nullptr && *pin_gib_env != '\0');
+    const double raw_gib = out.env_explicit ? std::atof(pin_gib_env) : 74.0;
+    uint64_t raw_cap = 0;
+    if (std::isfinite(raw_gib) && raw_gib > 0.0) {
+        constexpr double kTwoPow64 = 18446744073709551616.0;
+        const double scaled = raw_gib * 1073741824.0;
+        raw_cap = scaled >= kTwoPow64 ? (std::numeric_limits<uint64_t>::max)() : static_cast<uint64_t>(scaled);
+    }
+    out.raw_cap = raw_cap;
+
+    uint64_t base_cap = raw_cap;
+    if (policy.apply_phys_ram_clamp && phys_ram_bytes > 0) {
+        const uint64_t ratio_cap = static_cast<uint64_t>(static_cast<double>(phys_ram_bytes) * kHostPinPhysRamRatio);
+        const uint64_t phys_safe = sat_sub_u64(ratio_cap, kExistingNonArenaPinReserveBytes);
+        out.phys_safe = phys_safe;
+        if (!out.env_explicit) {
+            base_cap = std::min(raw_cap, phys_safe);
+        } else if (raw_cap > phys_safe) {
+            out.env_override_exceeds_safe = true;
+        }
+    }
+    out.base_cap = base_cap;
+    out.effective_budget = sat_sub_u64(base_cap, policy.reserve_bytes);
+    return out;
+}
+
+uint64_t plan_arena_pin_counts(const std::vector<uint64_t>& layer_blobs,
+                               const std::vector<int>& layer_cold_counts,
+                               int n_expert, uint64_t budget,
+                               std::vector<PinLayerPlan>& out_plan) {
+    const size_t n_layers = layer_blobs.size();
+    out_plan.assign(n_layers, PinLayerPlan{});
+    if (n_layers == 0 || n_expert <= 0 || layer_cold_counts.size() != n_layers) return 0;
+
+    uint64_t hot_bytes = 0;
+    for (size_t k = 0; k < n_layers; ++k) {
+        // Malformed-input guard only (valid callers always pass 0 <= cold_n <= n_expert).
+        const int cold_n = std::clamp(layer_cold_counts[k], 0, n_expert);
+        const int hot_n = n_expert - cold_n;
+        out_plan[k].n_hot = hot_n;
+        hot_bytes += layer_blobs[k] * static_cast<uint64_t>(hot_n);
+    }
+    const double hot_share = (hot_bytes == 0 || hot_bytes <= budget)
+        ? 1.0
+        : static_cast<double>(budget) / static_cast<double>(hot_bytes);
+    uint64_t left = budget;
+    for (size_t k = 0; k < n_layers; ++k) {
+        const int np = static_cast<int>(out_plan[k].n_hot * hot_share);
+        out_plan[k].n_pinned = np;
+        const uint64_t bytes = layer_blobs[k] * static_cast<uint64_t>(np);
+        out_plan[k].pinned_bytes = bytes;
+        left -= std::min<uint64_t>(left, bytes);
+    }
+    for (size_t k = 0; k < n_layers && hot_share >= 1.0; ++k) {
+        // Malformed-input guard only (prevents division by zero when a synthetic layer has blob == 0).
+        if (layer_blobs[k] == 0) continue;
+        const int more = static_cast<int>(
+            std::min<uint64_t>(static_cast<uint64_t>(n_expert - out_plan[k].n_pinned), left / layer_blobs[k]));
+        out_plan[k].n_pinned += more;
+        const uint64_t add = layer_blobs[k] * static_cast<uint64_t>(more);
+        out_plan[k].pinned_bytes += add;
+        left -= add;
+    }
+    return hot_bytes;
+}
+
+void ExpertArena::pin_hot(PinBudgetPolicy policy) {
+    // Never register a range while a reader may still be writing into it: cudaHostRegister over pages that are being
+    // written concurrently is not safe (a written byte can be lost).  Call it before start_read or after wait_read.
+    // Fail-stop rather than return: a silent return would start without any pinned expert.  `joined` is not atomic;
+    // pin_hot, start_read and wait_read are called from the thread that owns the arena.
+    if (rs_ && !rs_->joined) {
+        throw std::logic_error("ExpertArena::pin_hot called while async read is in progress");
+    }
+    if (pinned_bytes_ > 0) return;                        // idempotent: never re-register already pinned slabs
     const auto t0 = std::chrono::steady_clock::now();
     const int n_expert = n_expert_;
     // On Windows the WDDM driver maps page-locked host memory into the GPU's "shared GPU memory", which is capped
@@ -351,29 +472,33 @@ void ExpertArena::pin_hot() {
     // end of the region) only while the budget allows (STRATA_GLM_PIN_GIB, default 74); an unpinned expert's
     // misses go to the CPU pool, which does not need pinning.
     const char* env = sparsion::getenv_prefixed("STRATA_GLM_PIN_GIB");
-    const uint64_t budget = (uint64_t) ((env ? std::atof(env) : 74.0) * 1073741824.0);
-    if (pinned_bytes_ > 0) return;                        // idempotent: never re-register already pinned slabs
-    std::vector<int> n_hot;
-    uint64_t hot_bytes = 0;
+    const uint64_t phys_ram = policy.apply_phys_ram_clamp ? query_phys_ram_bytes() : 0ull;
+    const PinBudgetResult res = compute_pin_budget(env, phys_ram, policy);
+    if (res.host_policy_active) {
+        if (res.env_override_exceeds_safe) {
+            std::fprintf(stderr, "WARN arena_pin_override: explicit STRATA_GLM_PIN_GIB=%.2f GiB exceeds "
+                                 "phys_safe=%.2f GiB (phys_ram=%.1f GiB)\n",
+                         res.raw_cap / 1073741824.0, res.phys_safe / 1073741824.0, phys_ram / 1073741824.0);
+        }
+        std::fprintf(stderr, "INFO arena_pin_budget: mode=host raw_cap_gib=%.2f base_cap_gib=%.2f "
+                             "kv_reserve_gib=%.3f effective_arena_cap_gib=%.2f\n",
+                     res.raw_cap / 1073741824.0, res.base_cap / 1073741824.0,
+                     policy.reserve_bytes / 1073741824.0, res.effective_budget / 1073741824.0);
+    }
+    const uint64_t budget = res.effective_budget;
+
+    std::vector<uint64_t> blobs;
+    std::vector<int> colds;
+    blobs.reserve(moe_.size());
+    colds.reserve(moe_.size());
     for (int il : moe_) {                                 // hot = the experts not named cold
-        const ArenaLayer& l = layers_[(size_t) il];
-        const int cold_n = cold_n_[(size_t) il];
-        n_hot.push_back(n_expert - cold_n);
-        hot_bytes += l.blob * (uint64_t) (n_expert - cold_n);
+        blobs.push_back(layers_[(size_t) il].blob);
+        colds.push_back(cold_n_[(size_t) il]);
     }
-    // the whole hot part if it fits, else the same share of every layer; the cold rest with what is left
-    const double hot_share = hot_bytes <= budget ? 1.0 : (double) budget / (double) hot_bytes;
-    uint64_t left = budget;
+    std::vector<PinLayerPlan> plan;
+    const uint64_t hot_bytes = plan_arena_pin_counts(blobs, colds, n_expert, budget, plan);
     for (size_t k = 0; k < moe_.size(); ++k) {
-        ArenaLayer& l = layers_[(size_t) moe_[k]];
-        l.n_pinned = (int) (n_hot[k] * hot_share);
-        left -= std::min<uint64_t>(left, l.blob * (uint64_t) l.n_pinned);
-    }
-    for (size_t k = 0; k < moe_.size() && hot_share >= 1.0; ++k) {
-        ArenaLayer& l = layers_[(size_t) moe_[k]];
-        const int more = (int) std::min<uint64_t>((uint64_t) (n_expert - l.n_pinned), left / l.blob);
-        l.n_pinned += more;
-        left -= l.blob * (uint64_t) more;
+        layers_[(size_t) moe_[k]].n_pinned = plan[k].n_pinned;
     }
     for (int il : moe_) {
         ArenaLayer& l = layers_[(size_t) il];

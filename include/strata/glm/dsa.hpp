@@ -279,4 +279,162 @@ int64_t dsa_attention_work_floats(int T);
 void dsa_latent_import_f16(DsaCache c, const uint16_t* src, int64_t row0, int64_t rows, void* stream);
 void dsa_latent_export_f16(DsaCache c, uint16_t* dst, int64_t row0, int64_t rows, void* stream);
 
+// ------------------------------------------------------------------------------------ host-pinned sparse latent KV
+
+/// Placement mode for MLA latent KV storage.
+enum class KvOffload : int {
+    None = 0,   // default: all latent rows reside in GPU VRAM
+    Host = 1,   // latent rows reside in mapped host-pinned memory (UVA) and gather into GPU staging
+};
+
+/// Error bitmask accumulated via atomicOr into DsaHostStage::d_dedup_err on malformed selection inputs.
+inline constexpr uint32_t kDsaHostErrBadNsel    = 1u << 0;
+inline constexpr uint32_t kDsaHostErrBadCell    = 1u << 1;
+inline constexpr uint32_t kDsaHostErrOverflow   = 1u << 2;
+inline constexpr uint32_t kDsaHostErrProbeFull  = 1u << 3;
+inline constexpr uint32_t kDsaHostErrLookupMiss = 1u << 4;
+
+/// Vector load hint for UVA host-pinned gather kernels.
+enum class DsaHostLoadMode : int {
+    StreamCs = 0,   // __ldcs (streaming non-temporal hint, default)
+    Default  = 1,   // plain 128-bit uint4 load
+    GlobalCg = 2,   // __ldcg (cache in L2, bypass L1)
+};
+
+/// Per-MLA-layer host-pinned KV metadata, separated from DsaCache so DsaCache ABI stays unchanged.
+struct DsaHostLayer {
+    uint8_t* host_latent_h = nullptr;   // Host pointer (cudaHostAllocMapped; CPU / DMA host arg only)
+    uint8_t* host_latent_d = nullptr;   // Device UVA alias (cudaHostGetDevicePointer; GPU kernel arg only)
+    uint8_t* hot_ring = nullptr;        // Optional GPU VRAM recent-token ring [hot_cap][row_bytes]
+    int32_t hot_cap = 0;                // 0 (disabled) or power-of-two in [64, 32768]
+    bool is_nextn = false;              // false: trunk hot_valid_lo; true: NextN hot_valid_lo
+};
+
+/// Shared GPU staging and pool-dedup workspace reused across all MLA layers.
+struct DsaHostStage {
+    static constexpr int kDecMaxPools      = 4 * (kTopPools + 1);   // 2052 pools (T <= 4)
+    static constexpr int kPfMaxPools       = 4096;                  // staged pool capacity per plane
+    static constexpr int kSafePfSubBatch   = 4;                     // guaranteed-fit sub-batch (4 * 513 = 2052 <= 4096)
+    static constexpr int kHotSafetyToks    = 16;                    // rollback safety margin for hot_ring
+    static constexpr int kDefaultHotWindow = 4096;
+    static constexpr int kMinHotWindow     = 64;
+    static constexpr int kMaxHotWindow     = 32768;
+    static constexpr int kMaxHostContext   = 524288;
+
+    uint8_t*  buf[2]          = {nullptr, nullptr};   // [stage_pool_cap * 4][row_bytes] (zero-init once on alloc)
+    int32_t*  sel_staged[2]   = {nullptr, nullptr};   // [max_queries][kSelCap]
+    int32_t*  n_sel_staged[2] = {nullptr, nullptr};   // [max_queries] (0 on error -> no OOB read; o_lat may be NaN, host must check d_dedup_err every round)
+    int32_t*  uniq_pools[2]   = {nullptr, nullptr};   // [stage_pool_cap]
+    int32_t*  n_unique[2]     = {nullptr, nullptr};   // device int32 scalar
+    uint32_t* bitmap[2]       = {nullptr, nullptr};   // optional batch dedup bitmap [(max_pools + 31) / 32]
+    int32_t*  pool_to_slot[2] = {nullptr, nullptr};   // optional batch dedup map [max_pools]
+
+    // Mapped error scalar readable from host at round sync without extra D2H transfers.
+    uint32_t* h_dedup_err          = nullptr;   // host mapped pointer (cudaHostAllocMapped)
+    uint32_t* d_dedup_err          = nullptr;   // device alias of h_dedup_err (atomicOr on error)
+    int32_t*  h_overflow[2]        = {nullptr, nullptr};
+    int32_t*  d_overflow[2]        = {nullptr, nullptr};
+    int64_t*  d_hot_valid_lo_trunk = nullptr;   // device int64 scalar for trunk MLA layers
+    int64_t*  d_hot_valid_lo_mtp   = nullptr;   // device int64 scalar for NextN MLA layer
+
+    int32_t   stage_pool_cap = kPfMaxPools;
+    int64_t   max_pools      = 0;               // context / kPool (up to 131072 at 512K)
+};
+
+/// Returns true iff `hot_window` is 0 (disabled) or a power of two in [64, 32768].
+inline bool dsa_host_hot_window_valid(int32_t hot_window) noexcept {
+    if (hot_window == 0) return true;
+    if (hot_window < DsaHostStage::kMinHotWindow || hot_window > DsaHostStage::kMaxHotWindow) return false;
+    return (hot_window & (hot_window - 1)) == 0;
+}
+
+/// Returns true iff `p` is non-null and 16-byte aligned (required for uint4 vector loads/stores).
+inline bool dsa_host_ptr_aligned16(const void* p) noexcept {
+    return p != nullptr && (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+}
+
+/// Checked 64-bit byte size of one host-pinned latent layer (bounds verified before multiplication).
+inline bool dsa_host_latent_layer_bytes(int64_t context, int64_t row_bytes, uint64_t& out_bytes) noexcept {
+    out_bytes = 0;
+    if (context < kPool || (context % kPool) != 0 || context > DsaHostStage::kMaxHostContext) return false;
+    if (row_bytes <= 0 || (row_bytes % 32) != 0 || row_bytes > 65536) return false;
+    out_bytes = static_cast<uint64_t>(context) * static_cast<uint64_t>(row_bytes);
+    return true;
+}
+
+/// Checked 64-bit total host-pinned latent bytes across `n_mla_layers` layers.
+inline bool dsa_host_latent_total_bytes(int n_mla_layers, int64_t context, int64_t row_bytes,
+                                        uint64_t& out_bytes) noexcept {
+    out_bytes = 0;
+    if (n_mla_layers <= 0 || n_mla_layers > 256) return false;
+    uint64_t per_layer = 0;
+    if (!dsa_host_latent_layer_bytes(context, row_bytes, per_layer)) return false;
+    out_bytes = static_cast<uint64_t>(n_mla_layers) * per_layer;
+    return true;
+}
+
+/// Parses "--kv-offload" / env mode string ("none" or "host", exact lower case).
+inline bool parse_kv_offload(const char* s, KvOffload& out) noexcept {
+    if (!s) return false;
+    if (s[0] == 'n' && s[1] == 'o' && s[2] == 'n' && s[3] == 'e' && s[4] == '\0') { out = KvOffload::None; return true; }
+    if (s[0] == 'h' && s[1] == 'o' && s[2] == 's' && s[3] == 't' && s[4] == '\0') { out = KvOffload::Host; return true; }
+    return false;
+}
+
+/// Direct stream-ordered append of T positions starting at pos0 into GPU raw key/gate, GPU pooled keys,
+/// mapped host latent (h.host_latent_d), and (when hot_cap > 0) the trailing <= hot_cap rows of h.hot_ring.
+void dsa_host_append(DsaCache c, DsaHostLayer h, const float* key, const float* gate, const float* latent,
+                     const float* ape, int64_t pos0, int T, void* stream);
+void dsa_host_append_graph(DsaCache c, DsaHostLayer h, const float* key, const float* gate, const float* latent,
+                           const float* ape, const int64_t* pos0, int T, void* stream);
+
+/// 1-CTA device-side pool deduplication and cell remapping for T in [1, 4] queries (eager and graph-safe variants).
+/// Checks n_sel and logical/physical cell range (0 <= cell < min(cap, pos_end)) before pool shifting; any non-negative
+/// cell with cell >= cap or cell >= pos_end (including future cells in an incomplete trailing pool or pos_end <= 0)
+/// triggers kDsaHostErrBadCell.  On any error or overflow, sets *n_unique_out = 0, atomicOr's the error bitmask into
+/// d_dedup_err, fills sel_staged with -1, and sets n_sel_staged[0..T-1] = 0.
+/// Both n_sel_staged and d_dedup_err must be non-null.  Setting n_sel_staged = 0 prevents OOB reads in downstream
+/// attention kernels, but attention combine can produce NaN (0/0), so callers MUST inspect d_dedup_err on host
+/// every round and fail-closed the sequence on any non-zero mask.
+/// For the _graph variant, pos_end is computed device-side as *d_pos0 + T_append (T_append >= 0, d_pos0 non-null).
+/// When sort_pools is true (default), unique pool IDs are sorted strictly ascending for full determinism.
+void dsa_host_dedup_remap(const int32_t* sel, const int32_t* n_sel, int T, int64_t cap, int64_t pos_end,
+                          int32_t stage_pool_cap, int32_t* sel_staged, int32_t* n_sel_staged,
+                          int32_t* uniq_pools_out, int32_t* n_unique_out, uint32_t* d_dedup_err,
+                          void* stream, bool sort_pools = true);
+void dsa_host_dedup_remap_graph(const int32_t* sel, const int32_t* n_sel, int T, int64_t cap,
+                                const int64_t* d_pos0, int T_append, int32_t stage_pool_cap,
+                                int32_t* sel_staged, int32_t* n_sel_staged,
+                                int32_t* uniq_pools_out, int32_t* n_unique_out, uint32_t* d_dedup_err,
+                                void* stream, bool sort_pools = true);
+
+/// Non-deduplicating per-query remap path (diagnostic / dedup-off fallback) for T in [1, 4] queries.
+/// Enforces the same logical/physical cell range (cell < min(cap, pos_end)), non-null, and fail-closed contract
+/// on d_dedup_err, n_unique_out, n_sel_staged, and sel_staged.
+void dsa_host_nodedup_remap(const int32_t* sel, const int32_t* n_sel, int T, int64_t cap, int64_t pos_end,
+                            int32_t stage_pool_cap, int32_t* sel_staged, int32_t* n_sel_staged,
+                            int32_t* uniq_pools_out, int32_t* n_unique_out, uint32_t* d_dedup_err,
+                            void* stream);
+void dsa_host_nodedup_remap_graph(const int32_t* sel, const int32_t* n_sel, int T, int64_t cap,
+                                  const int64_t* d_pos0, int T_append, int32_t stage_pool_cap,
+                                  int32_t* sel_staged, int32_t* n_sel_staged,
+                                  int32_t* uniq_pools_out, int32_t* n_unique_out, uint32_t* d_dedup_err,
+                                  void* stream);
+
+/// Persistent-CTA coalesced gather from hot_ring (within valid recent window) or host_latent_d (UVA) into stage_buf,
+/// copying only valid_rows = min(4, pos_end - 4*pid) per pool.  T_append must be the full append width.
+/// d_err must be non-null (typically DsaHostStage::d_dedup_err); if any staged pool has pid < 0 or 4*pid >= pos_end
+/// (or pos_end <= 0 with *d_n_unique > 0), atomicOr's kDsaHostErrBadCell into d_err and skips copying that pool.
+/// Caller preconditions: 0 <= *d_n_unique <= stage_pool_cap (stage_buf holds at least stage_pool_cap * 4 * row_bytes),
+/// pos_end and row_bytes lie within the allocated host_latent / hot_ring / stage_buf bounds, and d_pos0 (for the
+/// _graph variant) is a valid non-null device pointer to an int64_t position scalar.
+void dsa_host_gather(DsaHostLayer h, const int64_t* d_hot_valid_lo, int64_t pos0, int T_append,
+                     const int32_t* uniq_pools, const int32_t* d_n_unique, const int32_t* d_overflow,
+                     uint8_t* stage_buf, int64_t row_bytes, uint32_t* d_err, void* stream,
+                     DsaHostLoadMode load_mode = DsaHostLoadMode::StreamCs);
+void dsa_host_gather_graph(DsaHostLayer h, const int64_t* d_hot_valid_lo, const int64_t* d_pos0, int T_append,
+                           const int32_t* uniq_pools, const int32_t* d_n_unique, const int32_t* d_overflow,
+                           uint8_t* stage_buf, int64_t row_bytes, uint32_t* d_err, void* stream,
+                           DsaHostLoadMode load_mode = DsaHostLoadMode::StreamCs);
+
 }  // namespace strata::glm

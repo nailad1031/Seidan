@@ -588,6 +588,39 @@ void section_refusals() {
                   prefix_image_check_layout(img, convert_prefix_layout(), 41, &ignored, e2) < 0,
               "kv_in_place image: no latent / pooled, meta kv_in_place 1, check_kv_in_place_layout ok, prefix_image_check_layout refuses");
         check(image_host_bytes(41, true) < image_host_bytes(41, false), "image_host_bytes(kv_in_place) is smaller");
+        // the in-place check classifies first and checks byte counts before finiteness
+        if (ok) {
+            const PrefixLayout lay = convert_prefix_layout();
+            auto refused = [&](const PrefixImage& m, const std::string& label, const char* want) {
+                for (bool cf : {true, false}) {
+                    std::string e;
+                    bool ig = false;
+                    const bool r = check_kv_in_place_layout(m, lay, 41, &ig, e, cf) < 0 && (!want || has(e, want));
+                    check(r, "kv_in_place refuses " + label + (cf ? " (check_finite=true): " : " (check_finite=false): ") + e);
+                }
+            };
+            PrefixImageFormatInfo fi;
+            std::string e;
+            check(prefix_image_classify(img, fi, e) && fi.format == PrefixImageFormat::KvInPlace, "classify: the sink's kv_in_place image");
+            { PrefixImage m = img; m.meta.emplace_back("kv_cache_quant", "q8"); m.meta.emplace_back("latent_row_bytes", "544");
+              m.meta.emplace_back("latent_format", "kvq-g32-f16scale-v1"); refused(m, "native keys + kv_in_place", "native");
+              std::string e3; bool ig = false;
+              check(prefix_image_check_layout(m, lay, 41, &ig, e3) < 0, "native + kv_in_place refused by prefix_image_check_layout too"); }
+            { PrefixImage m = img; m.meta.emplace_back("kv_cache_quant", "q8"); refused(m, "a partial native tag + kv_in_place", "partial"); }
+            { PrefixImage m = img; m.meta.emplace_back("kv_in_place", "1"); refused(m, "duplicate kv_in_place", "duplicate"); }
+            { PrefixImage m = img; m.set("kv_in_place", "0"); refused(m, "kv_in_place 0", nullptr); }
+            { PrefixImage m = img;
+              auto it = std::find_if(m.arrays.begin(), m.arrays.end(), [](const PrefixArray& a) { return a.name == "mla/45/raw_gate"; });
+              m.arrays.erase(it);
+              m.arrays.push_back(*m.find("mla/45/raw_key"));
+              refused(m, "a duplicate array in place of a missing one", "duplicate"); }
+            { PrefixImage m = img; const_cast<PrefixArray*>(m.find("mla/45/raw_key"))->data.pop_back();
+              refused(m, "a short payload", "bytes of"); }
+            { PrefixImage m = img; const_cast<PrefixArray*>(m.find("hprev"))->data.resize(8);
+              refused(m, "a short f32 payload (hprev)", "bytes of"); }
+            { std::string e3; bool ig = false;
+              check(check_kv_in_place_layout(img, lay, 41, &ig, e3, false) == 41, "the sink's kv_in_place image still passes (check_finite=false)"); }
+        }
     }
     {
         EmitCollector c(41);

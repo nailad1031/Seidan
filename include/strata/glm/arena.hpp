@@ -17,6 +17,7 @@
 
 #include "strata/glm/model.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -42,6 +43,52 @@ struct ArenaLayerSpec {
     int gu_type = -1, d_type = -1;
 };
 
+/// Conservative reservation for non-arena page-locked allocations (NextN host experts, prompt-end buffers,
+/// HostCopier / V100 staging, control packets, plus driver overhead) when clamping against physical RAM.
+inline constexpr uint64_t kExistingNonArenaPinReserveBytes = 3328599654ull;   // 3.10 GiB
+/// Fraction of total physical RAM kept as the safe page-locked ceiling under Windows WDDM.
+inline constexpr double kHostPinPhysRamRatio = 0.487;
+
+/// Pin budget adjustment policy for ExpertArena.
+/// Default values keep legacy STRATA_GLM_PIN_GIB behavior completely unchanged.
+struct PinBudgetPolicy {
+    uint64_t reserve_bytes = 0;         ///< pinned host bytes reserved outside ExpertArena (e.g. host-pinned KV)
+    bool apply_phys_ram_clamp = false;  ///< clamp default budget to physical-RAM WDDM headroom
+};
+
+/// Result of compute_pin_budget() for logging and deterministic host-side verification.
+struct PinBudgetResult {
+    uint64_t raw_cap = 0;                   ///< budget from STRATA_GLM_PIN_GIB (or 74 GiB default)
+    uint64_t base_cap = 0;                  ///< budget after optional physical-RAM clamp
+    uint64_t phys_safe = 0;                 ///< physical-RAM-derived ceiling (0 when clamp not applied)
+    uint64_t effective_budget = 0;          ///< final arena pin budget after saturating reserve deduction
+    bool host_policy_active = false;        ///< true when apply_phys_ram_clamp or reserve_bytes > 0
+    bool env_explicit = false;              ///< true when pin_gib_env was non-empty under host policy
+    bool env_override_exceeds_safe = false; ///< true when explicit env exceeds phys_safe under host policy
+};
+
+/// Per-layer pin plan computed on CPU before cudaHostRegister.
+struct PinLayerPlan {
+    int n_hot = 0;
+    int n_pinned = 0;
+    uint64_t pinned_bytes = 0;
+};
+
+/// Queries total physical RAM in bytes (0 if unavailable).
+uint64_t query_phys_ram_bytes() noexcept;
+
+/// Computes the ExpertArena pin budget without calling CUDA.
+/// When policy is default (reserve_bytes == 0 && !apply_phys_ram_clamp), uses the legacy formula verbatim.
+PinBudgetResult compute_pin_budget(const char* pin_gib_env, uint64_t phys_ram_bytes,
+                                   PinBudgetPolicy policy = {}) noexcept;
+
+/// Plans per-layer pinned expert counts from a budget (pure CPU helper used by ExpertArena::pin_hot).
+/// Returns total hot bytes across all layers.
+uint64_t plan_arena_pin_counts(const std::vector<uint64_t>& layer_blobs,
+                               const std::vector<int>& layer_cold_counts,
+                               int n_expert, uint64_t budget,
+                               std::vector<PinLayerPlan>& out_plan);
+
 class ExpertArena {
 public:
     ExpertArena();
@@ -55,9 +102,17 @@ public:
     /// included.  Prints progress to stderr.
     /// = reserve + start_read + wait for the read + (pin) pin_hot, in that order (the default, OFF path).
     bool open(const Model& model, int threads, bool pin, std::string& err,
-              const std::vector<std::pair<int, int>>* cold = nullptr);
-    /// Joins any reader still running (cancelling it first), unregisters and frees every layer.
+              const std::vector<std::pair<int, int>>* cold = nullptr,
+              PinBudgetPolicy policy = {});
+    /// Joins any reader still running (cancelling it first), unregisters and frees every layer.  After
+    /// abandon_for_quarantine: the readers are still joined, nothing is unregistered or freed.
     void close();
+    /// A fast prefill DLL call ended without a drain proof (Engine::fast_quarantined): its workers may still read the
+    /// blobs (through the lease's host view, its copy callback, a pinned DMA).  From now on close() and the destructor
+    /// keep every layer registered and allocated until the process ends (a leak, never a use after free).  Through the
+    /// engine's const pointer (EngineOptions::arena): it changes no layout, only how the memory ends.  Never undone.
+    void abandon_for_quarantine() const noexcept { abandoned_.store(true, std::memory_order_release); }
+    bool abandoned() const noexcept { return abandoned_.load(std::memory_order_acquire); }
 
     // GLMNEXT-87 cold start (the steps of open, for STRATA_GLM_COLD_OVERLAP=1, which overlaps them):
     /// Layout (the cold experts last in their layer) and the per-layer allocations; nothing is read.
@@ -79,10 +134,15 @@ public:
     /// Until the read is over; joins the readers.  false: err = the first error (the arena is NOT closed: a thread
     /// waiting in wait_layer may still be unwinding; close() or the destructor frees it).
     bool wait_read(std::string& err);
-    /// Registers each layer's hot prefix with CUDA up to STRATA_GLM_PIN_GIB (default 74).  The counts depend only on
-    /// the layout and the budget, never on the bytes: it may run while the readers are still writing.  Idempotent on
-    /// repeat calls; must complete before starting any concurrent reader of pinned() (e.g. V100Tier::open_async).
-    void pin_hot();
+    /// Registers each layer's hot prefix with CUDA up to STRATA_GLM_PIN_GIB (default 74), optionally adjusted by
+    /// `policy`.  The counts depend only on the layout and the budget, never on the bytes.  It must NOT run while the
+    /// readers are writing: call it after reserve and before start_read, or after wait_read.  Registering pages that
+    /// a reader is writing at the same time can lose written bytes, so a call while a read is in progress throws
+    /// std::logic_error (nothing is registered).  Idempotent on repeat calls; must complete before starting any
+    /// concurrent reader of pinned() (e.g. V100Tier::open_async).
+    /// Threading: pin_hot, start_read, wait_read (and close) are called from the one thread that owns the arena; the
+    /// read state's `joined` flag they check is not atomic.  Only wait_layer and cancel may run on other threads.
+    void pin_hot(PinBudgetPolicy policy = {});
     /// Fails the read with `why` (if it has not failed yet): readers stop after their current chunk, waiters wake.
     void cancel(const std::string& why = "arena: read cancelled");
     double pin_seconds() const { return pin_s_; }
@@ -113,6 +173,7 @@ private:
     uint64_t bytes_ = 0, pinned_bytes_ = 0;
     double load_s_ = 0, pin_s_ = 0;
     std::unique_ptr<ReadState> rs_;
+    mutable std::atomic<bool> abandoned_{false};   ///< abandon_for_quarantine: the memory outlives this object
 };
 
 /// Reads [off, off + n) of a file without the file cache (Windows: sector-aligned, several threads), into dst - the

@@ -60,6 +60,8 @@ struct Options : serve::FastServeCli {                  // GLMNEXT-83 WP5a: the 
     std::vector<int32_t> pin_boundary;                    // --prefix-cache-pin-boundary-ids (empty: the eog ids)
     std::string pin_cli_flag;                             // the first --prefix-cache-pin-* on the command line
     bool auto_pin = false, cache_report = false, evict_lineage = false;   // resolved by options()
+    int prefix_cache_kv_native = -1;                      // --prefix-cache-kv-native 0|1 (-1: env, else 1)
+    bool kv_native = true;                                // resolved by options(); effective only with q8 / q4
     uint64_t pin_budget = 0;                              // P in bytes (auto-pin only)
     bool mtp_sampling = true;
     bool image_mtp = false;                               // GLMNEXT-52: MTP for image requests (opt-in)
@@ -167,12 +169,13 @@ Options options(int argc, char** argv) {
                                 "--prefix-cache-pin-first 0|1 (1) --prefix-cache-pin-first-min-suffix 1..4096 (32) --prefix-cache-pin-history 1..256 (16) "
                                 "--prefix-cache-pin-probation 1..1024 (8) --prefix-cache-pin-half-life 1..4096 (32) --prefix-cache-pin-boundary-ids a,b (eog ids); "
                                 "every --prefix-cache-pin-* requires --prefix-cache-auto-pin 1 (env SEIDAN_PREFIX_CACHE_PIN_*, read only with auto-pin 1).\n");
+            std::fprintf(stderr,"--prefix-cache-kv-native 0|1: with --kv-cache-quant q8|q4, the RAM prefix cache keeps the latent rows as stored (q8 544 / q4 288 B/row, bit-exact restore; 0: F16 rows re-quantized on restore). Default 1; no effect with fp16; env SEIDAN_PREFIX_CACHE_KV_NATIVE.\n");
             std::fprintf(stderr,"--prefix-cache-report 0|1: the prefix cache keys at the end of DONE and one INFO line before READY (default: the auto-pin value; needs --prefix-cache-ram-gib > 0; env SEIDAN_PREFIX_CACHE_REPORT). "
                                 "--prefix-cache-evict lru|lineage: the turn entries' eviction order (default lru; env SEIDAN_PREFIX_CACHE_EVICT). "
                                 "With auto-pin 1 the line protocol also takes PCACHE CLEAR all|pins|turns between requests.\n");
             std::fprintf(stderr,"--elastic-cache 0|1: opt-in, idle prompt scratch (rows >= 8) and the latent blocks beyond the conversation lent to the expert cache at decode, taken back before use (default 0).\n");
             std::fprintf(stderr,"--mtp-expert-cache 0|1: opt-in, the NextN routed experts in the shared byte cache instead of 2.44 GiB resident (default 0). --mtp-moe-rows N: rows per NextN MoE call, 1..1152 (0 = 1152, default). --prompt-ring-lend 0|1: opt-in, the group prompt's residual ring borrowed from the expert cache per long prompt (default 0).\n");
-            std::fprintf(stderr,"--kv-cache-quant fp16|q8|q4: opt-in MLA latent KV cache quantization (q8: int8 + F16 scale per 32, 544 B/row; q4: 4-bit + F16 scale per 32, 288 B/row; fp16 1024 B/row, default; env SEIDAN_KV_CACHE_QUANT / STRATA_GLM_KV_CACHE_QUANT). Key / gate / pooled stay F16; export_prefix writes F16.\n");
+            std::fprintf(stderr,"--kv-cache-quant fp16|q8|q4: opt-in MLA latent KV cache quantization (q8: int8 + F16 scale per 32, 544 B/row; q4: 4-bit + F16 scale per 32, 288 B/row; fp16 1024 B/row, default; env SEIDAN_KV_CACHE_QUANT / STRATA_GLM_KV_CACHE_QUANT). Key / gate / pooled stay F16; the RAM prefix cache keeps q8 / q4 rows native (--prefix-cache-kv-native), a prefix image file is always F16.\n");
             std::fprintf(stderr,"--image-mtp 0|1: opt-in MTP for image requests (NextN rows at image positions take the image embedding; requires --mtp 1; default OFF).\n");
             std::fprintf(stderr,"--image-prefix-reuse 0|1: opt-in prefix / prompt-end reuse for image requests when the token ids and the SHA-256 of every injected image row span in the reused prefix are equal (default OFF).\n");
             std::fprintf(stderr,"--prefill-auto N: opt-in G4 + expert MMQ contract0 for >=N new text tokens after prefix reuse; 0=OFF (default). Requires manual group/MMQ/layer-major OFF.\n");
@@ -210,6 +213,7 @@ Options options(int argc, char** argv) {
         else if (a == "--prefix-cache-ram-gib") o.prefix_cache_ram_gib = parse_prefix_cache_ram_gib(value);
         else if (a == "--prefix-cache-auto-pin") o.prefix_cache_auto_pin = serve::bounded_int(value, 0, 1);   // GLMNEXT-32 P2
         else if (a == "--prefix-cache-report") o.prefix_cache_report = serve::bounded_int(value, 0, 1);
+        else if (a == "--prefix-cache-kv-native") o.prefix_cache_kv_native = parse_prefix_cache_kv_native(value, a);
         else if (a == "--prefix-cache-evict") o.prefix_cache_evict = parse_prefix_cache_evict(value, "--prefix-cache-evict");
         else if (a.rfind("--prefix-cache-pin-", 0) == 0) {
             if (o.pin_cli_flag.empty()) o.pin_cli_flag = a;
@@ -439,6 +443,20 @@ Options options(int argc, char** argv) {
             if (const char* v = env_or("STRATA_GLM_PREFIX_CACHE_EVICT", nullptr))
                 o.prefix_cache_evict = parse_prefix_cache_evict(v, "SEIDAN_PREFIX_CACHE_EVICT");
         o.evict_lineage = ram_on && o.prefix_cache_evict == 1;
+        {   // CLI > env SEIDAN_PREFIX_CACHE_KV_NATIVE > 1, only for an effective q8 / q4 KV cache mode (Engine::open's
+            // rule: --kv-cache-quant, else env SEIDAN_KV_CACHE_QUANT, else fp16).  fp16: the env is not read (no effect,
+            // never a startup failure); an invalid KV mode env is left to Engine::open to refuse.
+            int kv_mode = strata::glm::kvq::kFp16;
+            std::string kv_err;
+            if (!strata::glm::kvq::resolve(o.kv_cache_quant >= 0 ? o.kv_cache_quant : strata::glm::kvq::kFp16,
+                                           o.kv_cache_quant >= 0, sparsion::getenv_prefixed("STRATA_GLM_KV_CACHE_QUANT"),
+                                           kv_mode, kv_err))
+                kv_mode = strata::glm::kvq::kFp16;
+            const char* kv_native_env = (kv_mode != strata::glm::kvq::kFp16 && o.prefix_cache_kv_native < 0)
+                                            ? env_or("STRATA_GLM_PREFIX_CACHE_KV_NATIVE", nullptr)
+                                            : nullptr;
+            o.kv_native = resolve_prefix_cache_kv_native(o.prefix_cache_kv_native, kv_native_env, kv_mode);
+        }
         if (o.auto_pin) {
             // the env's pin values only with auto-pin 1 (an inherited env never breaks a startup without it)
             static const std::pair<const char*, const char*> kPinEnv[] = {
@@ -666,14 +684,15 @@ int main(int argc, char** argv) {
                 if (again < v100) v100 = again;
             }
         } else {
-            // GLMNEXT-87: reserve -> read (8 threads, background) | pin (here, meanwhile) -> count again -> the V100's
-            // allocations and its loader (layer by layer behind the read) -> the read's end -> Engine::open, which
-            // joins the loader before its last synchronize.  The pin counts do not depend on the bytes, so pinning
-            // while the readers write registers the same ranges; the V100 count and selection are as above.
+            // Cold overlap: reserve -> pin -> read (8 threads, background) -> count again -> the V100's allocations
+            // and its loader (layer by layer behind the read) -> the read's end -> Engine::open, which joins the loader
+            // before its last synchronize.  The pin completes before the readers start: registering pages while a
+            // reader writes them can lose written bytes (pin_hot refuses to run during a read).  The pin counts do
+            // not depend on the bytes, so the ranges are the same; the V100 count and selection are as above.
             if (!arena.reserve(model, err, v100 ? &cold : nullptr)) throw std::runtime_error("arena: " + err);
+            arena.pin_hot();
             if (!arena.start_read(model, 8, err)) throw std::runtime_error("arena: " + err);
             cancel_read.armed = true;
-            arena.pin_hot();
             if (o.v100 < 0 && v100 > 0) {               // registering the arena maps it into the V100 too: count again
                 const int again = v100_fit_experts(model, rank, primary);
                 if (again < v100) v100 = again;
@@ -1037,6 +1056,10 @@ int main(int argc, char** argv) {
         PrefixCacheConfig prefix_cache_cfg;              // GLMNEXT-32 Phase 2: with auto-pin 0 and lru = PrefixCache(budget)
         prefix_cache_cfg.budget_bytes = prefix_cache_budget;
         prefix_cache_cfg.lineage_evict = o.evict_lineage;
+        // one latent format for the cache, the export and the estimate (fp16 engine: always 0 = F16, a no-op)
+        prefix_cache_cfg.kv_quant = prefix_cache_kv_quant(o.kv_native, engine.kv_cache_quant());
+        const bool pc_native = prefix_cache_cfg.kv_quant != 0;
+        const PrefixExportOptions pc_export_opt{pc_native};
         if (o.auto_pin) {
             prefix_cache_cfg.pin_budget_bytes = o.pin_budget;
             prefix_cache_cfg.pin_max = size_t(o.pin_max);
@@ -1069,7 +1092,8 @@ int main(int argc, char** argv) {
             else ++mla_caches;
         }
         const PrefixExportShape pin_export_shape = prefix_export_shape(kda_layers, mla_caches, model.hparams.vocab_size,
-                                                                       model.hparams.embedding_length);
+                                                                       model.hparams.embedding_length,
+                                                                       prefix_cache_latent_row_bytes(prefix_cache_cfg.kv_quant));
         auto pc_log = [&prefix_cache](const char* event, const std::string& extra, size_t len, double ms) {
             std::fprintf(stderr, "%s\n", PrefixCache::format_event_line(event, extra, prefix_cache.used_bytes(),
                                                                        prefix_cache.slots(), len, ms).c_str());
@@ -1092,7 +1116,7 @@ int main(int argc, char** argv) {
         };
         // auto-pin: reserve -> export -> commit (the peak stays inside the budget); cancel on any failure
         auto pc_export_into = [&prefix_cache, &engine, &pc_log, &pc_log_demoted, &pc_log_evicted, &pin_req_seq,
-                               &pin_export_shape](const std::vector<int32_t>& ids, const std::vector<float>& lg,
+                               &pin_export_shape, pc_export_opt](const std::vector<int32_t>& ids, const std::vector<float>& lg,
                                                   std::vector<PrefixImageSpan> cspans, PrefixPrecision prec,
                                                   PrefixEntryClass cls, PrefixPinOrigin origin, std::string& err) -> bool {
             const auto t0 = serve::Clock::now();
@@ -1116,7 +1140,7 @@ int main(int argc, char** argv) {
             }
             try {
                 PrefixImage img;
-                if (!engine.export_prefix(img, err)) {
+                if (!engine.export_prefix(img, err, pc_export_opt)) {
                     prefix_cache.cancel(rv);
                     char ex[64];
                     std::snprintf(ex, sizeof ex, "class=%s reason=export_failed", cname);
@@ -1162,6 +1186,10 @@ int main(int argc, char** argv) {
                           o.prefix_cache_ram_gib, double(prefix_cache_budget) / 1048576.0);
             std::fprintf(stderr, "%s\n",
                          PrefixCache::format_event_line("init", init_extra, 0, 0, 0, 0.0).c_str());
+            if (pc_native)                                // only when native is in effect (fp16: no line)
+                std::fprintf(stderr, "INFO prefix_cache_kv=%s native=1 latent_row_bytes=%lld\n",
+                             strata::glm::kvq::name(prefix_cache_cfg.kv_quant),
+                             (long long) prefix_cache_latent_row_bytes(prefix_cache_cfg.kv_quant));
             sequence.scoped_image_prefix_reuse = true;
             // Value-captured helpers (never capture block-local lambdas by reference).
             static const auto to_cache_spans = [](const std::vector<serve::ImageSpan>& in) {
@@ -1245,7 +1273,7 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
-            sequence.prefix_cache_save = [&prefix_cache, &engine, &pc_export_into, pin_on](const std::vector<int32_t>& ids,
+            sequence.prefix_cache_save = [&prefix_cache, &engine, &pc_export_into, pin_on, pc_export_opt](const std::vector<int32_t>& ids,
                                                                   const std::vector<float>& lg,
                                                                   const std::vector<serve::ImageSpan>& spans,
                                                                   bool approx,
@@ -1257,7 +1285,7 @@ int main(int argc, char** argv) {
                 if (pin_on)                               // GLMNEXT-32 Phase 2: reserve -> export -> commit (B2-4)
                     return pc_export_into(ids, lg, std::move(cspans), prec, PrefixEntryClass::Turn, PrefixPinOrigin::None, serr);
                 PrefixImage img;
-                if (!engine.export_prefix(img, serr)) {
+                if (!engine.export_prefix(img, serr, pc_export_opt)) {
                     std::fprintf(stderr, "%s\n",
                                  PrefixCache::format_event_line("skip", "reason=export_failed", prefix_cache.used_bytes(),
                                                                 prefix_cache.slots(), ids.size(), serve::elapsed(t0)).c_str());
@@ -1428,6 +1456,15 @@ int main(int argc, char** argv) {
         if(fp_startup.hook()) {
             fast=std::make_unique<serve::FastPromptDriver<Engine,StepStats>>(engine,o.fp_route,
                 [](const std::string& s){std::printf("%s\n",s.c_str());});
+            // a call without a drain proof: its ERR, both streams flushed, std::_Exit - the request's buffers, the
+            // engine and the expert arena are never freed while a DLL worker may still use them
+            fast->set_on_broken([&engine](const std::string& m) {
+                if (const int code = serve::fast_quarantine_exit_code(engine.fast_quarantined(), &m, stdout, stderr))
+                    std::_Exit(code);
+            });
+            // an exception (std::bad_alloc included) from the fast call or the reporting after it while quarantined:
+            // a fixed ERR line and std::_Exit, nothing allocated
+            fast->set_on_quarantine(&serve::fast_quarantine_exit_fixed_err);
             sequence.fast_prompt_decide=[&](const serve::Request& req,size_t begin) {
                 return fast->decide(req.ids,begin,!req.vision_path.empty());
             };
@@ -1497,6 +1534,8 @@ int main(int argc, char** argv) {
         // GLMNEXT-26 W7: STRATA_GLM_HIT_SPLIT=1 adds one INFO line before DONE (default: no new output)
         const bool hit_split=[]{const char* v=sparsion::getenv_prefixed("STRATA_GLM_HIT_SPLIT");return v && std::atoi(v)!=0;}();
         for (;;) {
+            // a quarantine that reached no ERR (a request answered on another path, a continue): end before the next line
+            if (engine.fast_quarantined()) serve::fast_quarantine_exit_now(false);
             Line line;
             {
                 std::unique_lock<std::mutex> lock(box->mutex);
@@ -1600,12 +1639,20 @@ int main(int argc, char** argv) {
                     std::fputs(serve::prefix_cache_done_keys(r,prefix_cache.stats()).c_str(),stdout);
                 std::putchar('\n');
             } catch (const std::exception& e) {
+                // quarantined: the fixed ERR and std::_Exit first - building the message below may itself throw
+                if (engine.fast_quarantined()) serve::fast_quarantine_exit_now(true);
                 std::string message = e.what();
                 std::replace(message.begin(), message.end(), '\n', ' ');
                 std::replace(message.begin(), message.end(), '\r', ' ');
                 std::printf("ERR %s\n", message.c_str());
+            } catch (...) {
+                if (engine.fast_quarantined()) serve::fast_quarantine_exit_now(true);
+                throw;
             }
         }
+        // the same end for a quarantine that reached no request's ERR above (no ~Engine / ~ExpertArena after it)
+        if (const int code = serve::fast_quarantine_exit_code(engine.fast_quarantined(), nullptr, stdout, stderr))
+            std::_Exit(code);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "seidan-serve: %s\n", e.what());

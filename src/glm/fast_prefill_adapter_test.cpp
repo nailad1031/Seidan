@@ -117,6 +117,27 @@ int main(int argc, char** argv) {
     FastPlannerC2 bad;
     check(!bad.open(vectors + "/tinypack", 3, err), "faces 3 refused");
     check(!bad.open(tmp + "/no-such-pack", 2, err), "a missing pack refused");
+    // prefix DLL v3.3 WEIGHTS: an opened planner shows the digests of the metadata it read and its T rows
+    {
+        FastPackDigests d{}, want_d{};
+        const char* files[3] = {"glm_model.json", "glm_tensors.tsv", "glm_experts.tsv"};
+        bool read = true;
+        for (int k = 0; k < 3; ++k) {
+            std::string bytes;
+            read = slurp(vectors + "/tinypack/" + files[k], bytes) && read;
+            read = fast_sha256_from_hex(prefix_sha256(bytes.data(), bytes.size()), want_d[size_t(k)]) && read;
+        }
+        check(read && v1.table_digests(d) && d == want_d, "the opened planner's digests are the three files' SHA-256");
+        const FastTensorOrigin o = v1.table_row("token_embd.weight");
+        check(o.found && o.ggml_type == 14 && o.ne[0] == 4096 && o.ne[1] == 154880 && o.ne[2] == 1 && o.ne[3] == 1 &&
+                  o.offset == 520451616ull && o.bytes == 520396800ull && o.shard_name == "tiny-00001-of-00002.gguf" &&
+                  o.shard_path.size() > o.shard_name.size() &&
+                  o.shard_path.compare(o.shard_path.size() - o.shard_name.size(), o.shard_name.size(), o.shard_name) == 0,
+              "the opened planner's row for token_embd.weight (glm_tensors.tsv, its shard's resolved path)");
+        check(!v1.table_row("no.such.tensor").found, "a name the planner's table lacks: not found");
+        FastPlannerC2 none;
+        check(!none.table_digests(d), "an unopened planner shows no digests");
+    }
 
     // ---- 3. the sink factory and the sink
     const FastPrefillSinkFactory make = fast_sink_factory_c2(fast_convert_options(1));
@@ -307,9 +328,15 @@ int main(int argc, char** argv) {
         emitted = emitted && emit_one(*skv, kFastEmitHidden, -1, 4096, kFastTypeBF16) &&
                   emit_one(*skv, kFastEmitResidual, -1, 16384, kFastTypeBF16) &&
                   emit_one(*skv, kFastEmitHead, -1, 154880, kFastTypeF32);
+        skv->set_kv_in_place_quant(1);                    // the mode the engine sent (q8): the image records it
         PrefixImage kv_img;
         std::string ke;
         check(emitted && skv->finish(kv_img, ke), "kv_in_place synthetic export finish: " + ke);
+        check(kv_img.get(kFastKvInPlaceQuantMeta) == "1" &&
+                  fast_kv_in_place_import_three_way(1, kv_img.find_meta(kFastKvInPlaceQuantMeta), 1) &&
+                  !fast_kv_in_place_import_three_way(0, kv_img.find_meta(kFastKvInPlaceQuantMeta), 0) &&
+                  !fast_kv_in_place_import_three_way(1, kv_img.find_meta(kFastKvInPlaceQuantMeta), 0),
+              "kv_in_place image carries kv_in_place_quant=1 and passes the 3-way check only as q8 / q8 / q8");
         bool ignored = false;
         std::string lay_err;
         check(kv_img.get("kv_in_place") == "1" && !kv_img.find("mla/3/latent") && !kv_img.find("mla/45/pooled") &&

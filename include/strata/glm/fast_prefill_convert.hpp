@@ -170,7 +170,10 @@ inline int64_t check_kv_in_place_layout(const PrefixImage& img, const PrefixLayo
                                         std::string& err, bool check_finite = true) {
     using namespace prefix_detail;
     if (ignored_nextn) *ignored_nextn = false;
-    if (img.get("kv_in_place") != "1") { err = "prefix image: meta kv_in_place is not 1"; return -1; }
+    // the exclusive format first (a native KV tag, a duplicated / invalid kv_in_place is refused here too)
+    PrefixImageFormatInfo fmt;
+    if (!prefix_image_classify(img, fmt, err)) return -1;
+    if (fmt.format != PrefixImageFormat::KvInPlace) { err = "prefix image: meta kv_in_place is not 1"; return -1; }
     uint64_t n = 0, mpos = 0, rr = 0, rb = 0;
     const std::string nx = img.get("nextn");
     if (!parse_u64(img.get("position"), n) || n < 1 || !parse_u64(img.get("mpos"), mpos) || !parse_u64(img.get("raw_rows"), rr) ||
@@ -200,12 +203,16 @@ inline int64_t check_kv_in_place_layout(const PrefixImage& img, const PrefixLayo
     if (has_nextn) want["hprev"] = {"f32", {lay.embd}};
     if (img.find("logits")) want["logits"] = {"f32", {lay.vocab}};
     if (want.size() != img.arrays.size()) { err = "prefix image: array set size differs from the kv_in_place layout"; return -1; }
+    std::set<std::string> seen;
     for (const auto& a : img.arrays) {
+        if (!seen.insert(a.name).second) { err = "prefix image: duplicate array " + a.name; return -1; }
         const auto it = want.find(a.name);
         if (it == want.end()) { err = "prefix image: unexpected array " + a.name; return -1; }
         if (a.dtype != it->second.first || a.shape != it->second.second) { err = "prefix image: dtype/shape of " + a.name; return -1; }
+        const size_t count = a.elements();
+        // the byte count before any element is read (always, also with check_finite = false)
+        if (a.data.size() != count * a.item()) { err = "prefix image: bytes of " + a.name; return -1; }
         if (check_finite) {
-            const size_t count = a.elements();
             for (size_t i = 0; i < count; ++i) {
                 bool finite;
                 if (a.dtype == "f32") { float v; std::memcpy(&v, a.data.data() + 4 * i, 4); finite = std::isfinite(v); }
@@ -411,6 +418,7 @@ private:
             PrefixArray a;
             a.name = name;
             a.dtype = dtype;
+            if (a.item() == 0) throw std::invalid_argument("fast prefill convert: unknown dtype " + a.dtype + " of " + name);
             a.shape = std::move(shape);
             a.data = opt_.buffer_pool->take(name, a.elements() * a.item(), !opt_.uninit_arrays);
             img_.arrays.push_back(std::move(a));

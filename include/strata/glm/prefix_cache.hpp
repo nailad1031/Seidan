@@ -14,6 +14,10 @@
 //   I3 a turn save never evicts or demotes a pin                    I4 pins <= pin_max
 // Pins are scored by a decayed hit count (half-life in requests); a cold pin or a pin still on probation (no hit) can
 // be demoted to Turn to admit a new one.  With P == 0 (auto-pin OFF) every method behaves exactly as Phase 1.
+//
+// PrefixCacheConfig::kv_quant fixes the one latent format every entry has: 0 the F16
+// payload, 1 native q8, 2 native q4 (prefix_image_classify + prefix_image_storage_ok).  put / commit refuse any other
+// image as Invalid before any eviction, promotion or accounting.
 #pragma once
 
 #include "strata/glm/prefix_image.hpp"
@@ -117,6 +121,35 @@ inline double parse_prefix_cache_ram_gib(const std::string& s) {
         throw std::invalid_argument("--prefix-cache-ram-gib must be a finite number in 0..128");
     return v;
 }
+
+/// --prefix-cache-kv-native 0|1 / SEIDAN_PREFIX_CACHE_KV_NATIVE (exactly "0" or "1"; `shown` names the source).
+inline int parse_prefix_cache_kv_native(const std::string& s, const std::string& shown) {
+    if (s == "0") return 0;
+    if (s == "1") return 1;
+    throw std::invalid_argument(shown + " must be 0 or 1");
+}
+/// the CLI value (-1 omitted), else a set, non-empty env value, else the default 1.  An invalid env value
+/// refuses (as the other prefix-cache env switches do).
+inline bool resolve_prefix_cache_kv_native(int cli, const char* env) {
+    if (cli == 0 || cli == 1) return cli == 1;
+    if (cli != -1) throw std::invalid_argument("--prefix-cache-kv-native must be 0 or 1");
+    if (env && *env) return parse_prefix_cache_kv_native(env, "SEIDAN_PREFIX_CACHE_KV_NATIVE") == 1;
+    return true;
+}
+/// The same for the effective KV cache mode: with fp16 (or any mode other than q8 / q4) the option has no effect,
+/// so the env value is not read at all (an inherited invalid SEIDAN_PREFIX_CACHE_KV_NATIVE never stops an fp16
+/// startup) and the result is false; with q8 / q4 exactly resolve_prefix_cache_kv_native(cli, env).
+inline bool resolve_prefix_cache_kv_native(int cli, const char* env, int effective_kv_quant) {
+    if (effective_kv_quant != kvq::kQ8 && effective_kv_quant != kvq::kQ4) return false;
+    return resolve_prefix_cache_kv_native(cli, env);
+}
+/// the cache's latent format (PrefixCacheConfig::kv_quant): the engine's q8 / q4 mode with kv_native, else
+/// 0 (F16 payload; always 0 for an fp16 engine, so kv_native is a no-op there).
+inline uint8_t prefix_cache_kv_quant(bool kv_native, int engine_kv_quant) noexcept {
+    return kv_native && (engine_kv_quant == kvq::kQ8 || engine_kv_quant == kvq::kQ4) ? uint8_t(engine_kv_quant) : uint8_t(0);
+}
+/// the stored bytes of one latent row for a cache format (1024 / 544 / 288).
+inline int64_t prefix_cache_latent_row_bytes(uint8_t cache_kv_quant) noexcept { return kvq::row_bytes(cache_kv_quant); }
 
 // ---- GLMNEXT-32 Phase 2: classes, origins, block hashes --------------------------------------------------------------
 
@@ -290,7 +323,25 @@ struct PrefixCacheConfig {
     uint32_t reserve_margin_div = 64;
     bool lineage_evict = false;           // --prefix-cache-evict lineage (turn victims: ancestors with 2+ generations)
     bool block_hash = false;              // keep a block hash chain per entry (auto-pin ON)
+    uint8_t kv_quant = 0;                 // single-format: every entry's latent format: 0 F16 payload, 1 native q8, 2 native q4
 };
+
+/// single-format: `image` has exactly the cache's latent format (kv_quant 0: F16 payload; 1 / 2: native q8 / q4), by
+/// the shared classifier and the storage shape.  A kv_in_place image never matches (it holds no latent).
+inline bool prefix_cache_format_ok(const PrefixImage& image, uint8_t kv_quant, std::string* why = nullptr) {
+    std::string err;
+    PrefixImageFormatInfo fmt;
+    const PrefixImageFormat want = kv_quant == kvq::kQ8 ? PrefixImageFormat::NativeQ8
+                                 : kv_quant == kvq::kQ4 ? PrefixImageFormat::NativeQ4 : PrefixImageFormat::F16;
+    bool ok = kvq::valid_mode(kv_quant) && prefix_image_classify(image, fmt, err) && prefix_image_storage_ok(image, fmt, err);
+    if (ok && fmt.format != want) {
+        err = std::string("prefix cache: image format ") + prefix_image_format_name(fmt.format) + " is not the cache's " +
+              prefix_image_format_name(want);
+        ok = false;
+    }
+    if (!ok && why) *why = err.empty() ? std::string("prefix cache: invalid kv_quant") : err;
+    return ok;
+}
 
 /// The bytes reserved before an export of `expected` bytes: a margin above the estimate's error.
 inline uint64_t prefix_reserve_bytes(uint64_t expected, const PrefixCacheConfig& c) noexcept {
@@ -298,20 +349,24 @@ inline uint64_t prefix_reserve_bytes(uint64_t expected, const PrefixCacheConfig&
     return expected + (std::max<uint64_t>)(c.reserve_margin_min, expected / div);
 }
 
-/// The expected bytes of one exported entry (F16 latent rows): fixed + per_token * n.  GLM-5.3 Flash: 34 KDA layers of
-/// f32 state [64][128][128] + hist [3][3][8192], two vocab-sized logits rows, hprev, 12 MLA caches (11 + NextN) of
-/// latent 1024 B + pooled 64 B per token and an 8-row raw tail, plus the ids (4 B per token).
+/// The expected bytes of one exported entry: fixed + per_token * n.  GLM-5.3 Flash: 34 KDA layers of f32 state
+/// [64][128][128] + hist [3][3][8192], two vocab-sized logits rows, hprev, 12 MLA caches (11 + NextN) of a latent row
+/// (latent_row_bytes: 1024 F16, native 544 q8 / 288 q4) + pooled 64 B per token and an 8-row raw tail, plus
+/// the ids (4 B per token).  The caller passes the row bytes of the format it really exports (serve: the same value as
+/// PrefixCacheConfig::kv_quant and export_prefix's native option), so the reservation covers the commit.
 struct PrefixExportShape {
     uint64_t fixed_bytes = 0;
     uint64_t per_token_bytes = 0;
 };
-inline PrefixExportShape prefix_export_shape(int64_t kda_layers, int64_t mla_caches, int64_t vocab, int64_t hidden) noexcept {
+inline PrefixExportShape prefix_export_shape(int64_t kda_layers, int64_t mla_caches, int64_t vocab, int64_t hidden,
+                                             int64_t latent_row_bytes = 1024) noexcept {
     const uint64_t kda = kda_layers > 0 ? uint64_t(kda_layers) : 0, mla = mla_caches > 0 ? uint64_t(mla_caches) : 0;
     const uint64_t v = vocab > 0 ? uint64_t(vocab) : 0, h = hidden > 0 ? uint64_t(hidden) : 0;
+    const uint64_t row = latent_row_bytes > 0 ? uint64_t(latent_row_bytes) : 1024ull;
     PrefixExportShape s;
     s.fixed_bytes = kda * (4194304ull + 294912ull) + 2 * v * sizeof(float) + h * sizeof(float) + mla * 8ull * 2ull * 256ull +
                     sizeof(PrefixCacheEntry) + 4096;
-    s.per_token_bytes = mla * (1024ull + 64ull) + sizeof(int32_t) + 1;   // + 1: the block hash (8 B per 64 tokens), rounded up
+    s.per_token_bytes = mla * (row + 64ull) + sizeof(int32_t) + 1;   // + 1: the block hash (8 B per 64 tokens), rounded up
     return s;
 }
 inline uint64_t prefix_expected_bytes(int64_t n, const PrefixExportShape& s) noexcept {
@@ -621,6 +676,10 @@ public:
             res.status = PrefixCachePutStatus::Invalid;
             return res;
         }
+        if (!prefix_cache_format_ok(image, cfg_.kv_quant)) {   // single-format: before any eviction / promotion
+            res.status = PrefixCachePutStatus::Invalid;
+            return res;
+        }
         // Trim spare vector capacity before accounting so heap footprint stays strictly bounded by the budget.
         std::vector<uint64_t> bh;
         shrink_all(ids, image_spans, logits, image, bh);
@@ -740,6 +799,12 @@ public:
         release(rv);
         if (ids.empty() || !prefix_image_spans_valid(spans, ids.size()) ||
             (cls == PrefixEntryClass::Pinned && !spans.empty())) {
+            res.status = PrefixCachePutStatus::Invalid;
+            return res;
+        }
+        // single-format: the reservation is already released (once, above); refused before the accounting, the
+        // promotion of an equivalent entry and any further eviction / demotion
+        if (!prefix_cache_format_ok(image, cfg_.kv_quant)) {
             res.status = PrefixCachePutStatus::Invalid;
             return res;
         }

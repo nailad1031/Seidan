@@ -45,7 +45,7 @@ Primary GPU VRAM + Secondary V100 Tier + System RAM Streaming · OpenAI &amp; An
   - Default `fp16` is 100% bitwise invariant.
   - Group-32 `q8` (`544 B/row`) saves **~47% latent VRAM** (`+716 MiB` at 128K / `+1.4 GiB` at 256K) while accelerating decode bandwidth (`+7.7%` measured) with minimal KL (`0.003–0.020`). Group-32 `q4` (`288 B/row`) saves **~72% latent VRAM** (`+1.07 GiB` at 128K).
 - **Fast Cold Start & Multi-Slot Host-RAM Prefix Cache**:
-  - `SEIDAN_COLD_OVERLAP=1` overlaps arena reading, host pinning, and V100 H2D staging to cut cold boot time by **~42%** (`88.8s → 51.5s`, 100% bitwise identical).
+  - `SEIDAN_COLD_OVERLAP=1` overlaps arena reading with V100 H2D staging during cold boot. Host pinning completes before the arena read starts, so no page is registered while it is being written.
   - `--prefix-cache-ram-gib 16` caches turn-boundary KV/KDA states in host RAM for **~2.45x** rollback and multi-chat switching with exact token parity.
   - Opt-in `--prefix-cache-auto-pin 1` (default OFF) also pins **shared prefixes** (a common system prompt / tool definitions across conversations and sub-agents): the second request with the same prefix splits its prefill at the shared boundary, keeps that state in a protected part of the RAM budget (`--prefix-cache-pin-gib`, default `min(25%, 8 GiB)`), and later conversations prefill only their own suffix. `--prefix-cache-report 1` adds the cache counters to `DONE`, `/metrics` and `/v1/status`; `POST /v1/prefix_cache/clear` (`{"scope": "all"|"pins"|"turns"}`) empties it. The cache lives in the engine process only and is empty after an engine restart.
 - **Automatic Multi-GPU Coordination**:
@@ -99,6 +99,8 @@ cd Seidan
      - `[1]` Start the OpenAI / Anthropic compatible API server (`http://127.0.0.1:8090/v1`)
      - `[2]` Configure model, context length, KV cache quantization (`fp16` / `q8` / `q4`), temperature / `top_p` / `top_k`, VRAM cache (`--cache-gib`), port, V100 tier, and Vision settings (saved to `config/user_settings.json`)
      - `[3]` Run environment diagnostics (GPU / CUDA DLL / RAM / FastPF DLL SHA-256 / Vision / model integrity)
+   - `[Z]` offers Standard (FP16) and Speed (Q8 with the engine's v2_q default). The current model is kept when its pack is ready. The CLI equivalent is `2_start_server.bat --auto-recommend --profile standard|speed --model keep|auto` (defaults to `standard` and `keep`).
+   - On a primary CC 12.0 GPU with at least 32000 MiB, the Huihui 256K presets use B2048. At the 32607 MiB reference capacity, Standard uses 12.5 GiB for IQ3 and 14.25 GiB for IQ2. Speed uses 14.0 GiB for IQ3 and 15.25 GiB for IQ2. The launcher checks installed and free VRAM before starting, and reports any cache reduction.
    - **Stopping the server / Unloading the model**: Press **`Ctrl+C`** in the `2_start_server.bat` console window or **close the window (`×`)**. Seidan manages the engine in a Windows Job Object, so all GPU VRAM and System RAM are cleanly released on exit.
 
 ---
@@ -107,13 +109,14 @@ cd Seidan
 
 Seidan uses the `SEIDAN_*` prefix for runtime configuration and diagnostics (legacy `SPARSION_*`, `STRATA_GLM_*`, and `STRATA_*` names remain supported as fallbacks):
 
-> **Note (`2_start_server.bat` vs direct `seidan-serve`):** When launching via `2_start_server.bat` (`scripts/launcher.py`), settings in `config/user_settings.json` and the generated `config/runtime-active.json` (CLI flags and `env` block) take precedence over shell environment variables. Shell `SEIDAN_*` overrides apply directly when invoking `seidan-serve` / `serve.server` manually without launcher-generated overrides (except `SEIDAN_API_KEY` and `SEIDAN_METRICS_JSONL`, which are always honored).
+> **Note (`2_start_server.bat` vs direct `seidan-serve`):** When launching via `2_start_server.bat` (`scripts/launcher.py`), settings in `config/user_settings.json` and the generated `config/runtime-active.json` (CLI flags and `env` block) take precedence over shell environment variables. KDA's `auto` mode uses the precedence in the table below. Shell `SEIDAN_*` overrides apply directly when invoking `seidan-serve` / `serve.server` manually without launcher-generated overrides (except `SEIDAN_API_KEY` and `SEIDAN_METRICS_JSONL`, which are always honored).
 
 | Variable | Description |
 |---|---|
 | `SEIDAN_API_KEY` | Optional API key required on `/v1/*` endpoints (`Authorization: Bearer ...` or `x-api-key`) |
 | `SEIDAN_METRICS_JSONL` | Path or `1`/`0` to control privacy-strict JSONL request telemetry |
 | `SEIDAN_PREFIX_DIAG` | Enable prefix reuse diagnostics (`1`) |
+| `SEIDAN_KDA_GRAPH_KEYED` | `kda_graph_keyed=on/off` writes `1/0` to runtime `env` and takes precedence over the shell. The default `auto` offers `1` via `env_defaults` on a primary CC 12.0 GPU for IQ2 and for quantized-KV IQ3 (while keeping IQ3 FP16 at the engine default). Any explicitly set `SEIDAN_KDA_GRAPH_KEYED`, `SPARSION_KDA_GRAPH_KEYED`, or `STRATA_GLM_KDA_GRAPH_KEYED` takes precedence in `auto`, including `0` or an empty value. The engine checks the aliases in that order. `--graphs 0` disables the graph. |
 | `SEIDAN_V100_GRAPH` | Enable CUDA graph capture on secondary V100 tier (`1`/`0`) |
 | `SEIDAN_CACHE_DECAY` | Decay factor for `aged_lfu` expert cache (`0.50`–`0.999`) |
 | `SEIDAN_CACHE_TWO_SPEED` | Two-speed aged-LFU parameters (`fast,slow,weight`) |
@@ -124,13 +127,14 @@ Seidan uses the `SEIDAN_*` prefix for runtime configuration and diagnostics (leg
 | `SEIDAN_FAST_PREFILL_VISION_PREFIX` | Enable Hybrid Vision Prefix Fast Prefill (`1`/`0`, CLI `--fast-prefill-vision-prefix` takes precedence) |
 | `SEIDAN_FAST_PREFILL_VISION_FULL` | Enable Full-Prompt Vision Fast Prefill via DLL `_img_v1`/`_img_v2` (`1`/`0`, CLI `--fast-prefill-vision-full` takes precedence) |
 | `SEIDAN_FASTPF_KV_IN_PLACE` | Direct Fast Prefill KV write into Engine FP16 MLA buffers (`1`/`0`; auto-enabled by `launcher.py` for FP16, auto-disabled when `--kv-cache-quant q8\|q4` is active) |
-| `SEIDAN_COLD_OVERLAP` | Enable overlapped cold-start arena read & V100 staging (`1`/`0`, ~42% faster boot) |
+| `SEIDAN_COLD_OVERLAP` | Enable overlapped cold-start arena read & V100 staging (`1`/`0`) |
 | `SEIDAN_KV_CACHE_QUANT` | Opt-in MLA latent KV cache quantization (`fp16` default, `q8`, or `q4`; CLI `--kv-cache-quant` takes precedence) |
 | `SEIDAN_PREFIX_CACHE_RAM_GIB` | Host-RAM multi-slot prefix cache budget in GiB (`0`–`128`; CLI `--prefix-cache-ram-gib` takes precedence) |
 | `SEIDAN_PREFIX_CACHE_AUTO_PIN` | Opt-in shared-prefix auto-pin (`1`/`0`, default `0`; needs a RAM budget > 0, ignored with a warning otherwise; CLI `--prefix-cache-auto-pin` takes precedence) |
 | `SEIDAN_PREFIX_CACHE_PIN_*` | Auto-pin tuning (`_GIB`, `_MAX`, `_MIN_TOKENS`, `_MAX_SUFFIX`, `_ALIGN`, `_SNAP_WINDOW`, `_FIRST`, `_FIRST_MIN_SUFFIX`, `_HISTORY`, `_PROBATION`, `_HALF_LIFE`); read only when auto-pin is on, CLI `--prefix-cache-pin-*` takes precedence |
 | `SEIDAN_PREFIX_CACHE_REPORT` | Prefix cache counters in `DONE` / `/metrics` / `/v1/status` (`1`/`0`, default = the auto-pin value) |
 | `SEIDAN_PREFIX_CACHE_EVICT` | Turn-entry eviction order: `lru` (default) or `lineage` (older ancestors of a conversation first) |
+| `SEIDAN_PREFIX_CACHE_KV_NATIVE` | With `--kv-cache-quant q8\|q4`, keep the RAM prefix cache's latent rows in the quantized format (`544` / `288 B/row` instead of F16 `1024`; restored without re-quantizing). `1`/`0`, default `1`; no effect with `fp16`; prefix image files stay F16; CLI `--prefix-cache-kv-native` takes precedence |
 | `SEIDAN_FAST_PREFILL_DEVICE` | Optional CUDA device index override for Fast Prefill DLL (`sm_80/86/89/120`) |
 
 ---

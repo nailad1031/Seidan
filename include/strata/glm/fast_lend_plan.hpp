@@ -440,6 +440,23 @@ FastLendStep fast_lend_sequence(Ops& ops, const FastLendInputs& in, uint64_t& ke
 inline bool fast_completion_proof(const PrefixCompletion& c, uint64_t epoch) {
     return epoch != 0 && c.epoch == epoch && c.join_complete == 1 && c.join_recorded == epoch;
 }
+/// The v3.3 entry's proof: the v3.2 proof, and the DLL's IQ producer / chunk streamer threads all joined
+/// (worker_alive == 0) and no CUDA error on its streams (cuda_error == 0, the expand stream's final synchronize
+/// included).  The v3.3 DLL may read the engine's weights, stage cells and CopyPool, so a call that cannot show all
+/// three keeps them quarantined.
+inline bool fast_completion_proof_v33(const PrefixCompletion& c, uint64_t epoch) {
+    return fast_completion_proof(c, epoch) && c.worker_alive == 0 && c.cuda_error == 0;
+}
+
+// ---- kv_in_place: the engine's own device check of the caches it hands over -----------------------------------------
+/// One latent / pooled base of a kv_in_place layer as cudaPointerGetAttributes saw it (engine.cu push_layer, before the
+/// lend): the query succeeded (query_ok; the caller clears a failed query's error), the memory is device memory
+/// (cudaMemoryTypeDevice) and it lives on the device the DLL runs on (device; < 0, no DLL device: refused).  The DLL
+/// checks the same before any enqueue; this keeps an unsuitable cache from being offered at all (the call is refused
+/// before anything is lent and the prompt takes the usual prefill).
+inline bool fast_kv_in_place_device_ok(bool query_ok, bool device_memory, int ptr_device, int device) noexcept {
+    return query_ok && device_memory && device >= 0 && ptr_device == device;
+}
 
 /// Ops:
 ///   void quarantine(std::string& why)                 no proof: the span stays out of the cache, the engine is broken

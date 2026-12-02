@@ -1,4 +1,5 @@
 #include "strata/glm/model.hpp"
+#include "strata/glm/prefix_image.hpp"   // prefix_sha256 (the metadata digests)
 
 #include <algorithm>
 #include <charconv>
@@ -186,8 +187,9 @@ Role parse_role(const std::string& s) {
     if (s == "down") return Role::down;
     throw std::runtime_error("invalid expert role: " + s);
 }
-std::vector<std::vector<std::string>> tsv(const std::filesystem::path& path, const std::string& header, size_t columns) {
-    std::istringstream f(read_text(path));
+std::vector<std::vector<std::string>> tsv(const std::string& text, const std::filesystem::path& path, const std::string& header,
+                                         size_t columns) {
+    std::istringstream f(text);
     std::string line;
     require(bool(std::getline(f, line)), "empty TSV: " + path.u8string());
     if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -263,6 +265,7 @@ bool Model::open(const std::filesystem::path& dir, std::string& err) {
 void Model::load(const std::filesystem::path& dir) {
     pack_directory = dir;
     const auto text = read_text(dir / "glm_model.json");
+    metadata_sha256[0] = prefix_sha256(text.data(), text.size());
     const Json j = JsonParser(text).parse();
     require(j.at("format").str() == "strata-glm-gguf-reference" && j.at("version").i64() == 1, "unsupported pack format/version");
     architecture = j.at("architecture").str();
@@ -319,7 +322,10 @@ void Model::load(const std::filesystem::path& dir) {
     auto shard_id = [&](const std::string& name) {
         auto it = shard_ids.find(name); require(it != shard_ids.end(), "unknown shard: " + name); return it->second;
     };
-    for (const auto& r : tsv(dir / "glm_tensors.tsv", "name\ttype\ttype_name\tne0\tne1\tne2\tne3\tshard\toffset\tbytes\tn_dims", 11)) {
+    const auto tensors_text = read_text(dir / "glm_tensors.tsv");
+    metadata_sha256[1] = prefix_sha256(tensors_text.data(), tensors_text.size());
+    for (const auto& r : tsv(tensors_text, dir / "glm_tensors.tsv",
+                             "name\ttype\ttype_name\tne0\tne1\tne2\tne3\tshard\toffset\tbytes\tn_dims", 11)) {
         TensorRef t;
         t.name = r[0]; t.type = integer<int>(r[1]);
         require(r[2] == type_name(t.type), "type name/id mismatch: " + t.name);
@@ -330,7 +336,9 @@ void Model::load(const std::filesystem::path& dir) {
     }
     require(tensors_.size() == j.at("tensor_count").u64(), "tensor count mismatch");
     size_t expert_count = 0;
-    for (const auto& r : tsv(dir / "glm_experts.tsv", "layer\trole\ttype\tshard\toffset\tslice_bytes\tn_expert", 7)) {
+    const auto experts_text = read_text(dir / "glm_experts.tsv");
+    metadata_sha256[2] = prefix_sha256(experts_text.data(), experts_text.size());
+    for (const auto& r : tsv(experts_text, dir / "glm_experts.tsv", "layer\trole\ttype\tshard\toffset\tslice_bytes\tn_expert", 7)) {
         int il = integer<int>(r[0]); Role role = parse_role(r[1]);
         require(il >= 0 && il < h.block_count, "expert layer outside layer table");
         auto& e = experts_[size_t(il)][size_t(role)];

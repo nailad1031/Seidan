@@ -15,6 +15,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "../kernels/cuda/native_gemm.cuh"
 
@@ -1533,6 +1534,552 @@ __global__ void __launch_bounds__(128) dsa_attn_combine_kernel(const float* __re
     for (int k = 0; k < 4; ++k) o[tid * 4 + k] = acc[k] / L;
 }
 
+// ------------------------------------------------------------------------------------ host-pinned sparse latent KV
+
+/// Direct-write FP16 append to GPU raw key/gate, mapped host_latent_d, and (for the trailing <= hot_cap rows) hot_ring.
+/// Restricting hot_ring writes to t >= T - hot_cap guarantees distinct ring slots even when 0 < hot_cap < T.
+template <class Position>
+__global__ void __launch_bounds__(kIdxDim)
+dsa_write_host_kernel(DsaCache c, DsaHostLayer h, const float* __restrict__ key, const float* __restrict__ gate,
+                      const float* __restrict__ latent, Position pos0, int T) {
+    const int t = blockIdx.x, i = threadIdx.x;          // 128 threads
+    const int64_t pos = position_value(pos0) + t;
+    const int64_t raw = dsa_raw_address(c, pos);
+    c.key[raw * kIdxDim + i] = f2h(key[(size_t) t * kIdxDim + i]);
+    c.gate[raw * kIdxDim + i] = f2h(gate[(size_t) t * kIdxDim + i]);
+    const float* src_lat = latent + (size_t) t * kLatent + i * 4;
+    const uint64_t packed =
+        static_cast<uint64_t>(f2h(src_lat[0])) |
+        (static_cast<uint64_t>(f2h(src_lat[1])) << 16) |
+        (static_cast<uint64_t>(f2h(src_lat[2])) << 32) |
+        (static_cast<uint64_t>(f2h(src_lat[3])) << 48);
+    constexpr int64_t kFp16RowBytes = int64_t(kLatent) * 2;
+    *reinterpret_cast<uint64_t*>(h.host_latent_d + pos * kFp16RowBytes + i * 8) = packed;
+    if (h.hot_ring && h.hot_cap > 0 && t >= T - h.hot_cap) {
+        const int64_t slot = pos & int64_t(h.hot_cap - 1);
+        *reinterpret_cast<uint64_t*>(h.hot_ring + slot * kFp16RowBytes + i * 8) = packed;
+    }
+}
+
+/// Direct-write quantized (Q8 / Q4) append: quantizes into shared memory using kvq_group<Q> (bitwise identical to
+/// dsa_write_q_kernel), then emits coalesced 128-bit uint4 stores to host_latent_d and (when active) hot_ring.
+template <int Q, class Position>
+__global__ void __launch_bounds__(kIdxDim)
+dsa_write_q_host_kernel(DsaCache c, DsaHostLayer h, const float* __restrict__ key, const float* __restrict__ gate,
+                        const float* __restrict__ latent, Position pos0, int T) {
+    constexpr int64_t RB = kvq::row_bytes(Q);
+    constexpr int kVecCount = int(RB >> 4);             // 34 (Q8) or 18 (Q4)
+    __shared__ __align__(16) uint8_t s_row[RB];
+    const int t = blockIdx.x, i = threadIdx.x;          // 128 threads = 4 warps
+    const int64_t pos = position_value(pos0) + t;
+    const int64_t raw = dsa_raw_address(c, pos);
+    c.key[raw * kIdxDim + i] = f2h(key[(size_t) t * kIdxDim + i]);
+    c.gate[raw * kIdxDim + i] = f2h(gate[(size_t) t * kIdxDim + i]);
+    const int warp = i >> 5, lane = i & 31;
+    for (int g = warp; g < kvq::kGroups; g += 4) {
+        kvq_group<Q>(latent[(size_t) t * kLatent + g * kvq::kGroup + lane], lane, s_row, g);
+    }
+    __syncthreads();
+    if (i < kVecCount) {
+        const uint4 v = reinterpret_cast<const uint4*>(s_row)[i];
+        reinterpret_cast<uint4*>(h.host_latent_d + pos * RB)[i] = v;
+        if (h.hot_ring && h.hot_cap > 0 && t >= T - h.hot_cap) {
+            const int64_t slot = pos & int64_t(h.hot_cap - 1);
+            reinterpret_cast<uint4*>(h.hot_ring + slot * RB)[i] = v;
+        }
+    }
+}
+
+/// Fibonacci multiplicative hash mapping a pool ID to [0, 4095] using the upper 12 bits for better mixing.
+__device__ __forceinline__ uint32_t host_pool_hash(int32_t pid) {
+    return (static_cast<uint32_t>(pid) * 2654435761u) >> 20;
+}
+
+/// 1-CTA (512-thread) pool deduplication and cell remapping for T in [1, 4] queries (<= 2052 unique pools).
+/// Excludes negative cell entries before pool shifting, validates cell < min(cap, pos_end) (rejecting future cells
+/// inside an incomplete trailing pool or pos_end <= 0), sorts unique pools ascending when SortPools is true
+/// (reusing ht_val[4096] as scratch so total static smem stays ~40 KiB < 48 KiB), and fails closed on any error
+/// (n_unique=0, n_sel_staged=0, sel_staged=-1, atomicOr to d_dedup_err).
+template <bool SortPools, class Position>
+__global__ void __launch_bounds__(kSelThreads)
+dsa_host_dedup_remap_kernel(const int32_t* __restrict__ sel,
+                            const int32_t* __restrict__ n_sel,
+                            int T,
+                            int64_t cap,
+                            Position pos0_arg,
+                            int T_append,
+                            int32_t stage_pool_cap,
+                            int32_t* __restrict__ sel_staged,
+                            int32_t* __restrict__ n_sel_staged,
+                            int32_t* __restrict__ uniq_pools_out,
+                            int32_t* __restrict__ n_unique_out,
+                            uint32_t* __restrict__ d_dedup_err) {
+    constexpr int kHashCap = 4096;
+    constexpr uint32_t kHashMask = kHashCap - 1u;
+    __shared__ int32_t ht_key[kHashCap];
+    __shared__ int32_t ht_val[kHashCap];
+    __shared__ int32_t s_uniq[DsaHostStage::kDecMaxPools];
+    __shared__ int32_t s_count;
+    __shared__ uint32_t s_err;
+
+    const int tid = threadIdx.x;
+    for (int i = tid; i < kHashCap; i += kSelThreads) ht_key[i] = -1;
+    if (tid == 0) {
+        s_count = 0;
+        s_err = 0u;
+    }
+    __syncthreads();
+
+    if (tid < T) {
+        const int ns = n_sel[tid];
+        if (ns < 0 || ns > kSelCap) atomicOr(&s_err, kDsaHostErrBadNsel);
+    }
+    __syncthreads();
+
+    const int64_t pos_end = position_value(pos0_arg) + int64_t(T_append);
+    const int64_t cell_lim = pos_end < cap ? pos_end : cap;
+    const int total_cells = T * kSelCap;
+    const int eff_cap = stage_pool_cap < DsaHostStage::kDecMaxPools ? stage_pool_cap : DsaHostStage::kDecMaxPools;
+
+    // Phase A: union insertion of all valid pool IDs with consecutive-duplicate fast skip.
+    for (int idx = tid; idx < total_cells; idx += kSelThreads) {
+        const int t = idx / kSelCap;
+        const int j = idx - t * kSelCap;
+        int ns = n_sel[t];
+        if (ns < 0) ns = 0;
+        if (ns > kSelCap) ns = kSelCap;
+        if (j >= ns) continue;
+        const int32_t cell = sel[idx];
+        if (cell < 0) continue;                         // negative padding excluded before >> 2
+        if (int64_t(cell) >= cell_lim) {
+            atomicOr(&s_err, kDsaHostErrBadCell);
+            continue;
+        }
+        const int32_t pid = cell >> 2;
+        if (j > 0) {
+            const int32_t prev = sel[idx - 1];
+            if (prev >= 0 && int64_t(prev) < cell_lim && (prev >> 2) == pid) continue;
+        }
+        uint32_t slot = host_pool_hash(pid);
+        bool done = false;
+        for (int probe = 0; probe < kHashCap; ++probe) {
+            const int32_t old = atomicCAS(&ht_key[slot], -1, pid);
+            if (old == -1) {
+                const int u = atomicAdd(&s_count, 1);
+                if (u < eff_cap) {
+                    s_uniq[u] = pid;
+                } else {
+                    atomicOr(&s_err, kDsaHostErrOverflow);
+                }
+                done = true;
+                break;
+            }
+            if (old == pid) {
+                done = true;
+                break;
+            }
+            slot = (slot + 1u) & kHashMask;
+        }
+        if (!done) atomicOr(&s_err, kDsaHostErrProbeFull);
+    }
+    __syncthreads();
+
+    // Snapshot s_err into a register and synchronize before any warp can enter Publish and write s_err.
+    const uint32_t err0 = s_err;
+    __syncthreads();
+    if (err0 != 0u) {
+        if (tid == 0) {
+            *n_unique_out = 0;
+            atomicOr(d_dedup_err, err0);
+        }
+        if (tid < T) n_sel_staged[tid] = 0;
+        for (int idx = tid; idx < total_cells; idx += kSelThreads) sel_staged[idx] = -1;
+        return;
+    }
+
+    // Phase B: optional deterministic ascending sort of all n_u pools (handles up to 2052 via power-of-two <= 4096).
+    const int n_u = s_count;
+    if constexpr (SortPools) {
+        if (n_u > 1) {
+            int sort_n = 2;
+            while (sort_n < n_u) sort_n <<= 1;          // <= 4096 since n_u <= 2052
+            for (int i = tid; i < sort_n; i += kSelThreads) {
+                ht_val[i] = i < n_u ? s_uniq[i] : 0x7FFFFFFF;
+            }
+            __syncthreads();
+            const int half_n = sort_n >> 1;
+            for (int size = 2; size <= sort_n; size <<= 1) {
+                for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                    const int low_mask = stride - 1;
+                    for (int k = tid; k < half_n; k += kSelThreads) {
+                        const int i = ((k & ~low_mask) << 1) | (k & low_mask);
+                        const int j = i | stride;
+                        const bool asc = (i & size) == 0;
+                        const int32_t a = ht_val[i];
+                        const int32_t b = ht_val[j];
+                        if (asc ? (a > b) : (a < b)) {
+                            ht_val[i] = b;
+                            ht_val[j] = a;
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+            for (int i = tid; i < n_u; i += kSelThreads) s_uniq[i] = ht_val[i];
+            __syncthreads();
+        }
+    }
+
+    // Publish uniq_pools_out and populate ht_val[slot] -> compacted pool index u.
+    for (int u = tid; u < n_u; u += kSelThreads) {
+        const int32_t pid = s_uniq[u];
+        uniq_pools_out[u] = pid;
+        uint32_t slot = host_pool_hash(pid);
+        bool found = false;
+        for (int probe = 0; probe < kHashCap; ++probe) {
+            if (ht_key[slot] == pid) {
+                ht_val[slot] = u;
+                found = true;
+                break;
+            }
+            slot = (slot + 1u) & kHashMask;
+        }
+        if (!found) atomicOr(&s_err, kDsaHostErrLookupMiss);
+    }
+    if (tid == 0) *n_unique_out = n_u;
+    __syncthreads();
+
+    // Phase C: remap selection cell IDs into staged pool coordinates.
+    for (int idx = tid; idx < total_cells; idx += kSelThreads) {
+        const int t = idx / kSelCap;
+        const int j = idx - t * kSelCap;
+        const int ns = n_sel[t];
+        if (j >= ns) {
+            sel_staged[idx] = -1;
+            continue;
+        }
+        const int32_t cell = sel[idx];
+        if (cell < 0) {
+            sel_staged[idx] = -1;
+            continue;
+        }
+        const int32_t pid = cell >> 2;
+        const int32_t off = cell & 3;
+        uint32_t slot = host_pool_hash(pid);
+        int32_t mapped = -1;
+        for (int probe = 0; probe < kHashCap; ++probe) {
+            const int32_t k = ht_key[slot];
+            if (k == pid) {
+                mapped = ht_val[slot] * kPool + off;
+                break;
+            }
+            if (k == -1) break;
+            slot = (slot + 1u) & kHashMask;
+        }
+        if (mapped < 0) atomicOr(&s_err, kDsaHostErrLookupMiss);
+        sel_staged[idx] = mapped;
+    }
+    __syncthreads();
+
+    if (s_err != 0u) {
+        if (tid == 0) {
+            *n_unique_out = 0;
+            atomicOr(d_dedup_err, s_err);
+        }
+        if (tid < T) n_sel_staged[tid] = 0;
+        for (int idx = tid; idx < total_cells; idx += kSelThreads) sel_staged[idx] = -1;
+    } else {
+        if (tid < T) n_sel_staged[tid] = n_sel[tid];
+    }
+}
+
+/// Non-deduplicating per-query remap path (bypasses hash table; packs contiguous pool runs per query).
+template <class Position>
+__global__ void __launch_bounds__(kSelThreads)
+dsa_host_nodedup_remap_kernel(const int32_t* __restrict__ sel,
+                              const int32_t* __restrict__ n_sel,
+                              int T,
+                              int64_t cap,
+                              Position pos0_arg,
+                              int T_append,
+                              int32_t stage_pool_cap,
+                              int32_t* __restrict__ sel_staged,
+                              int32_t* __restrict__ n_sel_staged,
+                              int32_t* __restrict__ uniq_pools_out,
+                              int32_t* __restrict__ n_unique_out,
+                              uint32_t* __restrict__ d_dedup_err) {
+    __shared__ int s_warp[kSelThreads / 32];
+    __shared__ uint32_t s_err;
+    const int tid = threadIdx.x;
+    if (tid == 0) s_err = 0u;
+    __syncthreads();
+
+    if (tid < T) {
+        const int ns = n_sel[tid];
+        if (ns < 0 || ns > kSelCap) atomicOr(&s_err, kDsaHostErrBadNsel);
+    }
+    __syncthreads();
+
+    // Snapshot s_err into a register and synchronize before any warp enters the scan loop and writes BadCell/Overflow,
+    // guaranteeing uniform early return and preventing __syncthreads() divergence inside split_block_scan.
+    const uint32_t err0 = s_err;
+    __syncthreads();
+    const int total_cells = T * kSelCap;
+    if (err0 != 0u) {
+        if (tid == 0) {
+            *n_unique_out = 0;
+            atomicOr(d_dedup_err, err0);
+        }
+        if (tid < T) n_sel_staged[tid] = 0;
+        for (int idx = tid; idx < total_cells; idx += kSelThreads) sel_staged[idx] = -1;
+        return;
+    }
+
+    const int64_t pos_end = position_value(pos0_arg) + int64_t(T_append);
+    const int64_t cell_lim = pos_end < cap ? pos_end : cap;
+
+    int u_base = 0;
+    for (int t = 0; t < T; ++t) {
+        const int ns = n_sel[t];
+        const int row_off = t * kSelCap;
+        for (int base = 0; base < kSelCap; base += kSelThreads) {
+            const int j = base + tid;
+            const bool in_row = j < kSelCap;
+            const bool active = j < ns;
+            const int32_t cell = active ? sel[row_off + j] : -1;
+            bool valid = false;
+            if (active && cell >= 0) {
+                if (int64_t(cell) >= cell_lim) {
+                    atomicOr(&s_err, kDsaHostErrBadCell);
+                } else {
+                    valid = true;
+                }
+            }
+            bool new_run = false;
+            if (valid) {
+                if (j == 0) {
+                    new_run = true;
+                } else {
+                    const int32_t prev = sel[row_off + j - 1];
+                    new_run = (prev < 0 || int64_t(prev) >= cell_lim || (prev >> 2) != (cell >> 2));
+                }
+            }
+            int tile_runs = 0;
+            const int rank = split_block_scan(new_run, s_warp, tile_runs);
+            if (valid) {
+                const int slot = u_base + (new_run ? rank : (rank - 1));
+                if (slot < 0 || slot >= stage_pool_cap) {
+                    atomicOr(&s_err, kDsaHostErrOverflow);
+                    sel_staged[row_off + j] = -1;
+                } else {
+                    if (new_run) uniq_pools_out[slot] = cell >> 2;
+                    sel_staged[row_off + j] = slot * kPool + (cell & 3);
+                }
+            } else if (in_row) {
+                sel_staged[row_off + j] = -1;
+            }
+            u_base += tile_runs;
+        }
+    }
+    __syncthreads();
+
+    if (s_err != 0u) {
+        if (tid == 0) {
+            *n_unique_out = 0;
+            atomicOr(d_dedup_err, s_err);
+        }
+        if (tid < T) n_sel_staged[tid] = 0;
+        for (int idx = tid; idx < total_cells; idx += kSelThreads) sel_staged[idx] = -1;
+    } else {
+        if (tid == 0) *n_unique_out = u_base;
+        if (tid < T) n_sel_staged[tid] = n_sel[tid];
+    }
+}
+
+/// Persistent-CTA coalesced gather from GPU hot_ring (recent valid window) or mapped host_latent_d (UVA).
+/// Copies only valid_rows = min(4, pos_end - 4*pid) rows for each pool so trailing unwritten rows are never touched.
+/// Any out-of-range pool (pid < 0 or 4*pid >= pos_end, or pos_end <= 0 with n_u > 0) flags kDsaHostErrBadCell in d_err.
+constexpr int kHostGatherCtas = 128;
+
+template <class Position, DsaHostLoadMode LoadMode>
+__global__ void __launch_bounds__(128)
+dsa_host_gather_kernel(const uint8_t* __restrict__ host_latent_d,
+                       const uint8_t* __restrict__ hot_ring,
+                       int32_t hot_cap,
+                       const int64_t* __restrict__ d_hot_valid_lo,
+                       Position pos0_arg,
+                       int T_append,
+                       const int32_t* __restrict__ uniq_pools,
+                       const int32_t* __restrict__ d_n_unique,
+                       const int32_t* __restrict__ d_overflow,
+                       uint8_t* __restrict__ stage_buf,
+                       int64_t row_bytes,
+                       uint32_t* __restrict__ d_err) {
+    if (d_overflow && *d_overflow != 0) return;
+    const int n_u = *d_n_unique;
+    if (n_u <= 0) return;
+
+    const int64_t pos_end = position_value(pos0_arg) + int64_t(T_append);
+    if (pos_end <= 0) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) atomicOr(d_err, kDsaHostErrBadCell);
+        return;
+    }
+
+    int64_t hot_lo_pool = 0x7FFFFFFFFFFFFFFFll;
+    int64_t hot_hi_pool = -1;
+    if (hot_ring && hot_cap > 0) {
+        const int64_t safety_span = int64_t(hot_cap) - int64_t(DsaHostStage::kHotSafetyToks);
+        const int64_t ring_lo = pos_end > safety_span ? (pos_end - safety_span) : 0ll;
+        const int64_t valid_lo = d_hot_valid_lo ? *d_hot_valid_lo : 0ll;
+        const int64_t eff_lo = valid_lo > ring_lo ? valid_lo : ring_lo;
+        if (eff_lo < pos_end) {
+            hot_lo_pool = (eff_lo + 3ll) >> 2;
+            hot_hi_pool = (pos_end - 1ll) >> 2;
+        }
+    }
+
+    const int64_t pool_stride_bytes = int64_t(kPool) * row_bytes;
+    const int64_t hot_pool_mask = hot_cap > 0 ? (int64_t(hot_cap >> 2) - 1ll) : 0ll;
+    for (int u = blockIdx.x; u < n_u; u += gridDim.x) {
+        const int64_t pid = int64_t(uniq_pools[u]);
+        if (pid < 0 || (pid << 2) >= pos_end) {
+            if (threadIdx.x == 0) atomicOr(d_err, kDsaHostErrBadCell);
+            continue;
+        }
+        const int64_t pool_base = pid << 2;
+        const int valid_rows = (pool_base + 4ll <= pos_end) ? 4 : int(pos_end - pool_base);
+        const int n_vec = int((int64_t(valid_rows) * row_bytes) >> 4);
+
+        uint4* dst = reinterpret_cast<uint4*>(stage_buf + int64_t(u) * pool_stride_bytes);
+        if (pid >= hot_lo_pool && pid <= hot_hi_pool) {
+            const int64_t slot_pool = pid & hot_pool_mask;
+            const uint4* src = reinterpret_cast<const uint4*>(hot_ring + slot_pool * pool_stride_bytes);
+            for (int v = threadIdx.x; v < n_vec; v += 128) dst[v] = src[v];
+        } else {
+            const uint4* src = reinterpret_cast<const uint4*>(host_latent_d + pid * pool_stride_bytes);
+            for (int v = threadIdx.x; v < n_vec; v += 128) {
+                if constexpr (LoadMode == DsaHostLoadMode::StreamCs) {
+                    dst[v] = __ldcs(src + v);
+                } else if constexpr (LoadMode == DsaHostLoadMode::GlobalCg) {
+                    dst[v] = __ldcg(src + v);
+                } else {
+                    dst[v] = src[v];
+                }
+            }
+        }
+    }
+}
+
+void validate_host_layer(const DsaHostLayer& h, const char* fn) {
+    if (!dsa_host_ptr_aligned16(h.host_latent_d))
+        throw std::invalid_argument(std::string(fn) + ": host_latent_d must be non-null and 16-byte aligned");
+    if (h.hot_cap != 0) {
+        if (!dsa_host_hot_window_valid(h.hot_cap))
+            throw std::invalid_argument(std::string(fn) + ": hot_cap must be 0 or a power of two in [64, 32768]");
+        if (!dsa_host_ptr_aligned16(h.hot_ring))
+            throw std::invalid_argument(std::string(fn) + ": hot_ring must be non-null and 16-byte aligned");
+    }
+}
+
+template <class Position>
+void dsa_host_append_launch(DsaCache c, DsaHostLayer h, const float* key, const float* gate, const float* latent,
+                            const float* ape, Position pos0, int T, void* stream) {
+    if (T < 0) throw std::invalid_argument("dsa_host_append: T must be non-negative");
+    if constexpr (std::is_pointer_v<Position>) {
+        if (!pos0) throw std::invalid_argument("dsa_host_append_graph: pos0 must be non-null");
+    }
+    if (T == 0) return;
+    validate_host_layer(h, "dsa_host_append");
+    if (!kvq::valid_mode(c.latent_quant))
+        throw std::invalid_argument("dsa_host_append: invalid latent_quant");
+    if (c.latent_quant == kvq::kQ8)
+        dsa_write_q_host_kernel<kvq::kQ8><<<T, kIdxDim, 0, S(stream)>>>(c, h, key, gate, latent, pos0, T);
+    else if (c.latent_quant == kvq::kQ4)
+        dsa_write_q_host_kernel<kvq::kQ4><<<T, kIdxDim, 0, S(stream)>>>(c, h, key, gate, latent, pos0, T);
+    else
+        dsa_write_host_kernel<<<T, kIdxDim, 0, S(stream)>>>(c, h, key, gate, latent, pos0, T);
+    dsa_pool_kernel<<<T, kIdxDim, 0, S(stream)>>>(c, ape, pos0);
+}
+
+template <class Position>
+void dsa_host_dedup_remap_launch(const int32_t* sel, const int32_t* n_sel, int T, int64_t cap,
+                                 Position pos0, int T_append, int32_t stage_pool_cap,
+                                 int32_t* sel_staged, int32_t* n_sel_staged,
+                                 int32_t* uniq_pools_out, int32_t* n_unique_out,
+                                 uint32_t* d_dedup_err, void* stream, bool sort_pools, const char* fn) {
+    if (T < 1 || T > 4) throw std::invalid_argument(std::string(fn) + ": T must be in [1, 4]");
+    if (cap < kPool || (cap % kPool) != 0)
+        throw std::invalid_argument(std::string(fn) + ": cap must be a positive multiple of 4");
+    if (T_append < 0) throw std::invalid_argument(std::string(fn) + ": T_append must be non-negative");
+    if constexpr (std::is_pointer_v<Position>) {
+        if (!pos0) throw std::invalid_argument(std::string(fn) + ": d_pos0 must be non-null");
+    }
+    if (stage_pool_cap < 1) throw std::invalid_argument(std::string(fn) + ": stage_pool_cap must be positive");
+    if (!sel || !n_sel || !sel_staged || !n_sel_staged || !uniq_pools_out || !n_unique_out || !d_dedup_err)
+        throw std::invalid_argument(std::string(fn) + ": required pointer argument is null");
+    if (sort_pools) {
+        dsa_host_dedup_remap_kernel<true, Position><<<1, kSelThreads, 0, S(stream)>>>(
+            sel, n_sel, T, cap, pos0, T_append, stage_pool_cap, sel_staged, n_sel_staged,
+            uniq_pools_out, n_unique_out, d_dedup_err);
+    } else {
+        dsa_host_dedup_remap_kernel<false, Position><<<1, kSelThreads, 0, S(stream)>>>(
+            sel, n_sel, T, cap, pos0, T_append, stage_pool_cap, sel_staged, n_sel_staged,
+            uniq_pools_out, n_unique_out, d_dedup_err);
+    }
+}
+
+template <class Position>
+void dsa_host_nodedup_remap_launch(const int32_t* sel, const int32_t* n_sel, int T, int64_t cap,
+                                   Position pos0, int T_append, int32_t stage_pool_cap,
+                                   int32_t* sel_staged, int32_t* n_sel_staged,
+                                   int32_t* uniq_pools_out, int32_t* n_unique_out,
+                                   uint32_t* d_dedup_err, void* stream, const char* fn) {
+    if (T < 1 || T > 4) throw std::invalid_argument(std::string(fn) + ": T must be in [1, 4]");
+    if (cap < kPool || (cap % kPool) != 0)
+        throw std::invalid_argument(std::string(fn) + ": cap must be a positive multiple of 4");
+    if (T_append < 0) throw std::invalid_argument(std::string(fn) + ": T_append must be non-negative");
+    if constexpr (std::is_pointer_v<Position>) {
+        if (!pos0) throw std::invalid_argument(std::string(fn) + ": d_pos0 must be non-null");
+    }
+    if (stage_pool_cap < 1) throw std::invalid_argument(std::string(fn) + ": stage_pool_cap must be positive");
+    if (!sel || !n_sel || !sel_staged || !n_sel_staged || !uniq_pools_out || !n_unique_out || !d_dedup_err)
+        throw std::invalid_argument(std::string(fn) + ": required pointer argument is null");
+    dsa_host_nodedup_remap_kernel<Position><<<1, kSelThreads, 0, S(stream)>>>(
+        sel, n_sel, T, cap, pos0, T_append, stage_pool_cap, sel_staged, n_sel_staged,
+        uniq_pools_out, n_unique_out, d_dedup_err);
+}
+
+template <class Position>
+void dsa_host_gather_launch(DsaHostLayer h, const int64_t* d_hot_valid_lo, Position pos0, int T_append,
+                            const int32_t* uniq_pools, const int32_t* d_n_unique, const int32_t* d_overflow,
+                            uint8_t* stage_buf, int64_t row_bytes, uint32_t* d_err, void* stream,
+                            DsaHostLoadMode load_mode) {
+    if (T_append < 0) throw std::invalid_argument("dsa_host_gather: T_append must be non-negative");
+    if constexpr (std::is_pointer_v<Position>) {
+        if (!pos0) throw std::invalid_argument("dsa_host_gather_graph: d_pos0 must be non-null");
+    }
+    validate_host_layer(h, "dsa_host_gather");
+    if (!dsa_host_ptr_aligned16(stage_buf))
+        throw std::invalid_argument("dsa_host_gather: stage_buf must be non-null and 16-byte aligned");
+    if (row_bytes <= 0 || (row_bytes % 32) != 0)
+        throw std::invalid_argument("dsa_host_gather: row_bytes must be a positive multiple of 32");
+    if (!uniq_pools || !d_n_unique || !d_err)
+        throw std::invalid_argument("dsa_host_gather: uniq_pools, d_n_unique, and d_err must be non-null");
+    if (load_mode == DsaHostLoadMode::Default) {
+        dsa_host_gather_kernel<Position, DsaHostLoadMode::Default><<<kHostGatherCtas, 128, 0, S(stream)>>>(
+            h.host_latent_d, h.hot_ring, h.hot_cap, d_hot_valid_lo, pos0, T_append,
+            uniq_pools, d_n_unique, d_overflow, stage_buf, row_bytes, d_err);
+    } else if (load_mode == DsaHostLoadMode::GlobalCg) {
+        dsa_host_gather_kernel<Position, DsaHostLoadMode::GlobalCg><<<kHostGatherCtas, 128, 0, S(stream)>>>(
+            h.host_latent_d, h.hot_ring, h.hot_cap, d_hot_valid_lo, pos0, T_append,
+            uniq_pools, d_n_unique, d_overflow, stage_buf, row_bytes, d_err);
+    } else {
+        dsa_host_gather_kernel<Position, DsaHostLoadMode::StreamCs><<<kHostGatherCtas, 128, 0, S(stream)>>>(
+            h.host_latent_d, h.hot_ring, h.hot_cap, d_hot_valid_lo, pos0, T_append,
+            uniq_pools, d_n_unique, d_overflow, stage_buf, row_bytes, d_err);
+    }
+}
+
 }  // namespace
 
 void layer_norm(const float* x, const float* w, const float* b, float* y, int rows, int width, float eps, void* stream) {
@@ -1844,6 +2391,67 @@ void dsa_latent_export_f16(DsaCache c, uint16_t* dst, int64_t row0, int64_t rows
     if (c.latent_quant == kvq::kQ8) dsa_latent_export_kernel<kvq::kQ8><<<(unsigned) rows, 128, 0, S(stream)>>>(c, dst, row0);
     else if (c.latent_quant == kvq::kQ4) dsa_latent_export_kernel<kvq::kQ4><<<(unsigned) rows, 128, 0, S(stream)>>>(c, dst, row0);
     else throw std::invalid_argument("dsa_latent_export_f16: the cache is not quantized");
+}
+
+void dsa_host_append(DsaCache c, DsaHostLayer h, const float* key, const float* gate, const float* latent,
+                     const float* ape, int64_t pos0, int T, void* stream) {
+    dsa_host_append_launch(c, h, key, gate, latent, ape, pos0, T, stream);
+}
+
+void dsa_host_append_graph(DsaCache c, DsaHostLayer h, const float* key, const float* gate, const float* latent,
+                           const float* ape, const int64_t* pos0, int T, void* stream) {
+    dsa_host_append_launch(c, h, key, gate, latent, ape, pos0, T, stream);
+}
+
+void dsa_host_dedup_remap(const int32_t* sel, const int32_t* n_sel, int T, int64_t cap, int64_t pos_end,
+                          int32_t stage_pool_cap, int32_t* sel_staged, int32_t* n_sel_staged,
+                          int32_t* uniq_pools_out, int32_t* n_unique_out, uint32_t* d_dedup_err,
+                          void* stream, bool sort_pools) {
+    dsa_host_dedup_remap_launch(sel, n_sel, T, cap, pos_end, 0, stage_pool_cap, sel_staged, n_sel_staged,
+                                uniq_pools_out, n_unique_out, d_dedup_err, stream, sort_pools, "dsa_host_dedup_remap");
+}
+
+void dsa_host_dedup_remap_graph(const int32_t* sel, const int32_t* n_sel, int T, int64_t cap,
+                                const int64_t* d_pos0, int T_append, int32_t stage_pool_cap,
+                                int32_t* sel_staged, int32_t* n_sel_staged,
+                                int32_t* uniq_pools_out, int32_t* n_unique_out, uint32_t* d_dedup_err,
+                                void* stream, bool sort_pools) {
+    dsa_host_dedup_remap_launch(sel, n_sel, T, cap, d_pos0, T_append, stage_pool_cap, sel_staged, n_sel_staged,
+                                uniq_pools_out, n_unique_out, d_dedup_err, stream, sort_pools,
+                                "dsa_host_dedup_remap_graph");
+}
+
+void dsa_host_nodedup_remap(const int32_t* sel, const int32_t* n_sel, int T, int64_t cap, int64_t pos_end,
+                            int32_t stage_pool_cap, int32_t* sel_staged, int32_t* n_sel_staged,
+                            int32_t* uniq_pools_out, int32_t* n_unique_out, uint32_t* d_dedup_err,
+                            void* stream) {
+    dsa_host_nodedup_remap_launch(sel, n_sel, T, cap, pos_end, 0, stage_pool_cap, sel_staged, n_sel_staged,
+                                  uniq_pools_out, n_unique_out, d_dedup_err, stream, "dsa_host_nodedup_remap");
+}
+
+void dsa_host_nodedup_remap_graph(const int32_t* sel, const int32_t* n_sel, int T, int64_t cap,
+                                  const int64_t* d_pos0, int T_append, int32_t stage_pool_cap,
+                                  int32_t* sel_staged, int32_t* n_sel_staged,
+                                  int32_t* uniq_pools_out, int32_t* n_unique_out, uint32_t* d_dedup_err,
+                                  void* stream) {
+    dsa_host_nodedup_remap_launch(sel, n_sel, T, cap, d_pos0, T_append, stage_pool_cap, sel_staged, n_sel_staged,
+                                  uniq_pools_out, n_unique_out, d_dedup_err, stream, "dsa_host_nodedup_remap_graph");
+}
+
+void dsa_host_gather(DsaHostLayer h, const int64_t* d_hot_valid_lo, int64_t pos0, int T_append,
+                     const int32_t* uniq_pools, const int32_t* d_n_unique, const int32_t* d_overflow,
+                     uint8_t* stage_buf, int64_t row_bytes, uint32_t* d_err, void* stream,
+                     DsaHostLoadMode load_mode) {
+    dsa_host_gather_launch(h, d_hot_valid_lo, pos0, T_append, uniq_pools, d_n_unique, d_overflow,
+                           stage_buf, row_bytes, d_err, stream, load_mode);
+}
+
+void dsa_host_gather_graph(DsaHostLayer h, const int64_t* d_hot_valid_lo, const int64_t* d_pos0, int T_append,
+                           const int32_t* uniq_pools, const int32_t* d_n_unique, const int32_t* d_overflow,
+                           uint8_t* stage_buf, int64_t row_bytes, uint32_t* d_err, void* stream,
+                           DsaHostLoadMode load_mode) {
+    dsa_host_gather_launch(h, d_hot_valid_lo, d_pos0, T_append, uniq_pools, d_n_unique, d_overflow,
+                           stage_buf, row_bytes, d_err, stream, load_mode);
 }
 
 }  // namespace strata::glm

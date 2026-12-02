@@ -17,6 +17,13 @@
 //   mla/<L>/latent f16 [n,512], mla/<L>/pooled f16 [n/4,128], mla/<L>/raw_key|raw_gate f16 [R,128] (positions n-R..n-1)
 //   hprev f32 [4096] (NextN only), logits f32 [154880] (optional)
 //   L = 45: the NextN block's cache (present iff meta nextn = 1, then meta mpos = n).
+//
+// Native KV image, IN MEMORY ONLY (the RAM prefix cache of a q8 / q4 engine; the file format
+// above is unchanged and prefix_image_write / prefix_image_read refuse u8 before creating / reading anything):
+//   meta kv_cache_quant q8|q4, meta latent_row_bytes 544|288 (kvq::row_bytes), meta latent_format kvq-g32-f16scale-v1
+//   mla/<L>/latent u8 [n, latent_row_bytes]: the device rows byte for byte (codes, then the 16 F16 scales)
+// The format of an image (F16 payload / native q8 / native q4 / fast prefill kv_in_place) is decided once, before any
+// branch, by prefix_image_classify (exclusive; a partial or duplicated reserved key is refused).
 #pragma once
 
 #include <algorithm>
@@ -26,10 +33,13 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include "strata/glm/kv_quant.hpp"
 
 namespace strata::glm {
 
@@ -127,12 +137,18 @@ template <class T, class U>
 bool operator!=(const PrefixDefaultInitAlloc<T>&, const PrefixDefaultInitAlloc<U>&) noexcept { return false; }
 using PrefixBytes = std::vector<uint8_t, PrefixDefaultInitAlloc<uint8_t>>;
 
+/// Bytes of one element of `dtype`: f32 4, f16 2, u8 1 (a native KV latent, in memory only), anything else 0
+/// (unknown: refused by put, the writer, the reader and the layout checks).
+inline size_t prefix_dtype_item(const std::string& dtype) noexcept {
+    return dtype == "f32" ? 4 : dtype == "f16" ? 2 : dtype == "u8" ? 1 : 0;
+}
+
 struct PrefixArray {
-    std::string name, dtype;          // dtype "f32" | "f16"
+    std::string name, dtype;          // dtype "f32" | "f16" (files and every image) | "u8" (native KV latent, memory only)
     std::vector<int64_t> shape;
     PrefixBytes data;                 // W239 Part 3: PrefixBytes (was std::vector<uint8_t>; the same operations)
     size_t elements() const { size_t n = 1; for (auto d : shape) n *= size_t(d); return n; }
-    size_t item() const { return dtype == "f32" ? 4 : 2; }
+    size_t item() const { return prefix_dtype_item(dtype); }
 };
 
 struct PrefixImage {
@@ -146,6 +162,11 @@ struct PrefixImage {
         for (const auto& kv : meta) if (kv.first == key) return kv.second;
         return def;
     }
+    /// The key's value, nullptr when the image has no such key (get() cannot tell that from an empty value).
+    const std::string* find_meta(const std::string& key) const noexcept {
+        for (const auto& kv : meta) if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
     void set(const std::string& key, const std::string& value) {
         for (auto& kv : meta) if (kv.first == key) { kv.second = value; return; }
         meta.emplace_back(key, value);
@@ -153,7 +174,9 @@ struct PrefixImage {
     /// A new array of the shape's bytes: zeroed (the 8fd12da5 behaviour), or with zero_init = false not written at all
     /// (W239 Part 3: the caller writes every byte before any read).  W238 M4: resize + memset, not assign(n, 0) (which
     /// would construct byte by byte through the allocator).
+    /// an unknown dtype (item() == 0) throws std::invalid_argument (never an empty array of the wrong size).
     PrefixArray& put(const std::string& name, const std::string& dtype, std::vector<int64_t> shape, bool zero_init = true) {
+        if (prefix_dtype_item(dtype) == 0) throw std::invalid_argument("prefix image: unknown dtype " + dtype + " of " + name);
         PrefixArray a; a.name = name; a.dtype = dtype; a.shape = std::move(shape);
         const size_t bytes = a.elements() * a.item();
         a.data.resize(bytes);
@@ -279,6 +302,9 @@ inline bool prefix_image_write(const std::string& path, const PrefixImage& img, 
     std::vector<uint64_t> offs;
     uint64_t at = 0;
     for (const auto& a : img.arrays) {
+        // the file's dtypes are f32 / f16 only (an explicit allow list, checked before the file is created): a native KV
+        // image (u8 latent) never leaves memory
+        if (a.dtype == "u8") { err = "prefix image: bad array " + a.name + " (a u8 native KV latent is memory only)"; return false; }
         if (!key_ok(a.name, true) || (a.dtype != "f32" && a.dtype != "f16") || a.shape.empty() || a.shape.size() > 4 ||
             a.data.size() != a.elements() * a.item()) { err = "prefix image: bad array " + a.name; return false; }
         at = round_up(at, 64); offs.push_back(at);
@@ -384,7 +410,145 @@ struct PrefixLayout {
     std::vector<int> kda, mla;
     bool nextn = false;
     int kda_heads = 64, kda_dim = 128, kda_inner = 8192, latent = 512, idx = 128, embd = 4096, vocab = 154880;
+    // the engine's latent cache mode (kvq: 0 fp16, 1 q8, 2 q4) and stored row bytes.  A native image is
+    // accepted only with the same mode and row bytes; an F16 image is accepted in every mode (q8 / q4 re-quantize it).
+    int kv_quant = 0;
+    int64_t latent_row_bytes = 1024;
 };
+
+// ---- the image's format, decided once and exclusively ---------------------------------
+inline constexpr const char* kPrefixMetaKvQuant = "kv_cache_quant";
+inline constexpr const char* kPrefixMetaLatentRowBytes = "latent_row_bytes";
+inline constexpr const char* kPrefixMetaLatentFormat = "latent_format";
+inline constexpr const char* kPrefixMetaKvInPlace = "kv_in_place";
+
+enum class PrefixImageFormat : uint8_t {
+    F16 = 0,          // the v1 payload (mla/<L>/latent f16 [n,512]); no reserved KV key
+    NativeQ8 = 1,     // mla/<L>/latent u8 [n,544] + the three native keys (memory only)
+    NativeQ4 = 2,     // mla/<L>/latent u8 [n,288] + the three native keys (memory only)
+    KvInPlace = 3,    // meta kv_in_place 1: latent / pooled already written by the fast prefill DLL (no latent array)
+};
+inline const char* prefix_image_format_name(PrefixImageFormat f) noexcept {
+    switch (f) {
+        case PrefixImageFormat::F16: return "f16";
+        case PrefixImageFormat::NativeQ8: return "native_q8";
+        case PrefixImageFormat::NativeQ4: return "native_q4";
+        case PrefixImageFormat::KvInPlace: return "kv_in_place";
+    }
+    return "?";
+}
+struct PrefixImageFormatInfo {
+    PrefixImageFormat format = PrefixImageFormat::F16;
+    int kv_quant = 0;                     // kvq mode of a native latent (0 for F16 / kv_in_place)
+    int64_t latent_row_bytes = 1024;      // stored bytes of one native latent row (1024 for F16 / kv_in_place)
+    bool native() const noexcept { return format == PrefixImageFormat::NativeQ8 || format == PrefixImageFormat::NativeQ4; }
+};
+
+/// The image's format from its meta only (no array is read; no side effect): exclusive, decided once before any
+/// branch on it (import_prefix, check_layout, check_kv_in_place_layout, PrefixCache::put / commit).  Refused (false +
+/// err): a reserved key (kv_cache_quant, latent_row_bytes, latent_format, kv_in_place) present more than once; a
+/// kv_in_place that is not "1"; one or two of the three native keys without the others; kv_cache_quant other than
+/// q8 / q4 (fp16 is never tagged); latent_row_bytes not exactly kvq::row_bytes(mode) in decimal; an unknown
+/// latent_format; the native keys together with kv_in_place.
+inline bool prefix_image_classify(const PrefixImage& img, PrefixImageFormatInfo& out, std::string& err) {
+    out = PrefixImageFormatInfo{};
+    const char* keys[4] = {kPrefixMetaKvQuant, kPrefixMetaLatentRowBytes, kPrefixMetaLatentFormat, kPrefixMetaKvInPlace};
+    int count[4] = {0, 0, 0, 0};
+    const std::string* val[4] = {nullptr, nullptr, nullptr, nullptr};
+    for (const auto& kv : img.meta)
+        for (int k = 0; k < 4; ++k)
+            if (kv.first == keys[k]) { ++count[k]; val[k] = &kv.second; }
+    for (int k = 0; k < 4; ++k)
+        if (count[k] > 1) { err = std::string("prefix image: duplicate meta ") + keys[k]; return false; }
+    const bool in_place = count[3] == 1;
+    if (in_place && *val[3] != "1") { err = "prefix image: meta kv_in_place must be 1 when present"; return false; }
+    const int native_keys = count[0] + count[1] + count[2];
+    if (native_keys != 0 && native_keys != 3) {
+        err = "prefix image: partial native KV meta (kv_cache_quant, latent_row_bytes and latent_format go together)";
+        return false;
+    }
+    if (native_keys == 3 && in_place) { err = "prefix image: a native KV image cannot be kv_in_place"; return false; }
+    if (in_place) { out.format = PrefixImageFormat::KvInPlace; return true; }
+    if (native_keys == 0) return true;   // F16
+    // the whole std::string, its length included (never c_str()): "q8" followed by a NUL byte and more is refused
+    const std::string& tag = *val[0];
+    const int mode = tag == kvq::name(kvq::kQ8) ? kvq::kQ8 : tag == kvq::name(kvq::kQ4) ? kvq::kQ4 : -1;
+    if (mode < 0) {
+        err = "prefix image: meta kv_cache_quant " + *val[0] + " is not a native mode (q8 | q4)";
+        return false;
+    }
+    if (*val[1] != std::to_string(kvq::row_bytes(mode))) {
+        err = "prefix image: meta latent_row_bytes " + *val[1] + " is not " + std::to_string(kvq::row_bytes(mode)) + " (" +
+              kvq::name(mode) + ")";
+        return false;
+    }
+    if (*val[2] != kvq::latent_format(mode)) { err = "prefix image: unknown latent_format " + *val[2]; return false; }
+    out.format = mode == kvq::kQ8 ? PrefixImageFormat::NativeQ8 : PrefixImageFormat::NativeQ4;
+    out.kv_quant = mode;
+    out.latent_row_bytes = kvq::row_bytes(mode);
+    return true;
+}
+
+namespace prefix_detail {
+/// "mla/<digits>/latent"
+inline bool is_latent_name(const std::string& n) {
+    if (n.size() < 12 || n.compare(0, 4, "mla/") != 0 || n.compare(n.size() - 7, 7, "/latent") != 0) return false;
+    for (size_t i = 4; i < n.size() - 7; ++i) if (n[i] < '0' || n[i] > '9') return false;
+    return true;
+}
+/// every row of a native latent array is well formed (kvq::row_valid).  Checked always (also with
+/// check_finite = false): the F16 element scan never reads a u8 array.
+/// The byte count of `a`'s shape (elements x item), or false: an unknown dtype, a negative dimension, or a product
+/// that does not fit size_t (checked before each multiplication, so [2^59, 544] cannot wrap around to 0).
+inline bool array_shape_bytes(const PrefixArray& a, size_t& bytes) {
+    size_t n = a.item();
+    if (n == 0) return false;
+    for (const int64_t d : a.shape) {
+        if (d < 0) return false;
+        const uint64_t u = uint64_t(d);
+        if (u > uint64_t(SIZE_MAX)) return false;
+        if (u != 0 && n > SIZE_MAX / size_t(u)) return false;
+        n *= size_t(u);
+    }
+    bytes = n;
+    return true;
+}
+inline bool native_rows_ok(const PrefixArray& a, int mode, int64_t row_bytes) {
+    const size_t rows = a.shape.empty() ? 0 : size_t(a.shape[0]);
+    for (size_t r = 0; r < rows; ++r)
+        if (!kvq::row_valid(a.data.data() + r * size_t(row_bytes), mode)) return false;
+    return true;
+}
+}  // namespace prefix_detail
+
+/// The storage shape of an image of a known format, without the model geometry (PrefixCache::put / commit; the layout
+/// checks are stricter): array names unique, every dtype known with the shape's byte count; F16 / kv_in_place: no u8
+/// array; native: every mla/<L>/latent is u8 [rows, latent_row_bytes] (at least one), no other u8 array.
+inline bool prefix_image_storage_ok(const PrefixImage& img, const PrefixImageFormatInfo& fmt, std::string& err) {
+    std::set<std::string> seen;
+    size_t latents = 0;
+    for (const auto& a : img.arrays) {
+        if (!seen.insert(a.name).second) { err = "prefix image: duplicate array " + a.name; return false; }
+        if (a.item() == 0) { err = "prefix image: unknown dtype " + a.dtype + " of " + a.name; return false; }
+        size_t bytes = 0;
+        if (!prefix_detail::array_shape_bytes(a, bytes)) { err = "prefix image: bad shape of " + a.name; return false; }
+        if (a.data.size() != bytes) { err = "prefix image: bytes of " + a.name; return false; }
+        const bool latent = prefix_detail::is_latent_name(a.name);
+        if (fmt.native() && latent) {
+            // at least one row (a 0-row pooled array of a short image stays valid; a native latent never has 0 rows)
+            if (a.dtype != "u8" || a.shape.size() != 2 || a.shape[0] <= 0 || a.shape[1] != fmt.latent_row_bytes) {
+                err = "prefix image: native latent dtype/shape of " + a.name;
+                return false;
+            }
+            ++latents;
+        } else if (a.dtype == "u8") {
+            err = "prefix image: u8 array " + a.name + " in a " + prefix_image_format_name(fmt.format) + " image";
+            return false;
+        }
+    }
+    if (fmt.native() && latents == 0) { err = "prefix image: native KV image without a latent array"; return false; }
+    return true;
+}
 
 /// Checks an image against `lay`: meta (position, mpos, nextn, raw_rows, raw_begin, layout), the exact array set,
 /// dtypes, shapes and finiteness.  An image with NextN arrays may be imported into an engine without NextN (they are
@@ -392,10 +556,26 @@ struct PrefixLayout {
 /// GLMNEXT-26 W239 build 5 Part 3: every array's byte count must be its shape's (W238 S8: checked always, also by
 /// default; before, a short array was read past its end); check_finite = false skips only the per-element finiteness
 /// scan (the engine passes false only for an in-memory image whose sink verified every element, FastSinkC2).
+/// the format comes from prefix_image_classify first (a kv_in_place image is refused here: it has its own
+/// check, fastpf::check_kv_in_place_layout).  A native image needs lay.kv_quant / lay.latent_row_bytes to match and
+/// every mla/<L>/latent as u8 [n, row]; its rows are checked by kvq::row_valid even with check_finite = false.  Array
+/// names must be unique (a duplicate can no longer stand in for a missing array).
 inline int64_t prefix_image_check_layout(const PrefixImage& img, const PrefixLayout& lay, int64_t capacity,
                                          bool* ignored_nextn, std::string& err, bool check_finite = true) {
     using namespace prefix_detail;
     if (ignored_nextn) *ignored_nextn = false;
+    PrefixImageFormatInfo fmt;
+    if (!prefix_image_classify(img, fmt, err)) return -1;
+    if (fmt.format == PrefixImageFormat::KvInPlace) {
+        err = "prefix image: a kv_in_place image is checked by check_kv_in_place_layout only";
+        return -1;
+    }
+    const bool native = fmt.native();
+    if (native && (lay.kv_quant != fmt.kv_quant || lay.latent_row_bytes != fmt.latent_row_bytes)) {
+        err = std::string("prefix import: kv_cache_quant ") + kvq::name(fmt.kv_quant) + " (native) does not match the engine's " +
+              kvq::name(lay.kv_quant);
+        return -1;
+    }
     uint64_t n = 0, mpos = 0, rr = 0, rb = 0;
     const std::string nx = img.get("nextn");
     if (!parse_u64(img.get("position"), n) || n < 1 || !parse_u64(img.get("mpos"), mpos) ||
@@ -416,7 +596,8 @@ inline int64_t prefix_image_check_layout(const PrefixImage& img, const PrefixLay
     if (has_nextn) mla.push_back(kPrefixNextN);
     for (int L : mla) {
         const std::string p = "mla/" + std::to_string(L) + "/";
-        want[p + "latent"] = {"f16", {int64_t(n), lay.latent}};
+        if (native) want[p + "latent"] = {"u8", {int64_t(n), int64_t(fmt.latent_row_bytes)}};
+        else want[p + "latent"] = {"f16", {int64_t(n), lay.latent}};
         want[p + "pooled"] = {"f16", {int64_t(n / 4), lay.idx}};
         want[p + "raw_key"] = {"f16", {int64_t(R), lay.idx}};
         want[p + "raw_gate"] = {"f16", {int64_t(R), lay.idx}};
@@ -424,12 +605,18 @@ inline int64_t prefix_image_check_layout(const PrefixImage& img, const PrefixLay
     if (has_nextn) want["hprev"] = {"f32", {lay.embd}};
     if (img.find("logits")) want["logits"] = {"f32", {lay.vocab}};
     if (want.size() != img.arrays.size()) { err = "prefix image: array set size differs from the engine's layout"; return -1; }
+    std::set<std::string> seen;
     for (const auto& a : img.arrays) {
+        if (!seen.insert(a.name).second) { err = "prefix image: duplicate array " + a.name; return -1; }
         auto it = want.find(a.name);
         if (it == want.end()) { err = "prefix image: unexpected array " + a.name; return -1; }
         if (a.dtype != it->second.first || a.shape != it->second.second) { err = "prefix image: dtype/shape of " + a.name; return -1; }
         const size_t count = a.elements();
         if (a.data.size() != count * a.item()) { err = "prefix image: bytes of " + a.name; return -1; }
+        if (a.dtype == "u8") {                        // a native latent (the only u8 in `want`): rows, never the F16 scan
+            if (!native_rows_ok(a, fmt.kv_quant, fmt.latent_row_bytes)) { err = "prefix image: invalid native row in " + a.name; return -1; }
+            continue;
+        }
         if (!check_finite) continue;
         for (size_t i = 0; i < count; ++i) {
             bool finite;

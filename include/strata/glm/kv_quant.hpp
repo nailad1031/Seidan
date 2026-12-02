@@ -71,12 +71,32 @@ inline bool resolve(int opt_mode, bool opt_explicit, const char* env, int& mode,
     return true;
 }
 
-/// Latent bytes of `layers` MLA caches of `positions` rows (the trunk's 12 + NextN's 1 = 13 in production).
+/// Latent bytes of `layers` MLA caches of `positions` rows (the trunk's 11 + NextN's 1 = 12 in production).
 inline uint64_t latent_bytes(int mode, int64_t positions, int layers) {
     return uint64_t(positions) * uint64_t(row_bytes(mode)) * uint64_t(layers);
 }
 inline uint64_t saved_bytes(int mode, int64_t positions, int layers) {
     return latent_bytes(kFp16, positions, layers) - latent_bytes(mode, positions, layers);
+}
+
+// ---- the native latent rows of a RAM prefix image (prefix_image.hpp) --------------------
+/// meta latent_format of a native PrefixImage latent (rows of row_bytes(mode) bytes exactly as stored on the device:
+/// group 32, the 16 F16 scales after the codes at scale_offset(mode)).  "" for fp16 (an F16 image has no latent_format).
+/// A change to the row layout above must change this string (v2): an older image is then refused, never misread.
+inline const char* latent_format(int mode) { return mode == kQ8 || mode == kQ4 ? "kvq-g32-f16scale-v1" : ""; }
+/// One stored q8 / q4 row is well formed: its 16 F16 scales are finite (no Inf / NaN exponent) and, for q8, no code
+/// in [0, 512) is 0x80 (-128: q8_code clamps to [-127, 127], so a -128 never comes from the quantizer).  Every q4
+/// nibble is a valid code and a negative scale is what q4_scale produces for a positive extreme, so q4 checks only the
+/// scales.  false for fp16 / an unknown mode (only native rows are checked here).
+inline bool row_valid(const uint8_t* row, int mode) {
+    if (mode != kQ8 && mode != kQ4) return false;
+    const uint8_t* sc = row + scale_offset(mode);
+    for (int g = 0; g < kGroups; ++g) {
+        uint16_t h;
+        std::memcpy(&h, sc + 2 * g, 2);
+        if ((h & 0x7C00u) == 0x7C00u) return false;
+    }
+    return mode != kQ8 || std::memchr(row, 0x80, size_t(kWidth)) == nullptr;
 }
 
 // ---- elastic cache (W14 / Build 7a elastic_fine) context-segment math with the row stride -----------------------

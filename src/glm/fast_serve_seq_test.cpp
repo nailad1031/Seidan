@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <iostream>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <thread>
 
@@ -43,6 +44,10 @@ struct FakeEngine {
     std::string fast_detail;                          // GLMNEXT-83: FastPrefillInfo::detail
     std::function<void(FastPrefillInfo&)> tweak;      // GLMNEXT-83: extra info fields (the buffer test)
     int fast_sleep_ms = 0;
+    bool quarantined = false;                         // Engine::fast_quarantined (a call without a drain proof)
+    bool quarantine_in_call = false;                  // the fake call sets it (as a no-proof return does)
+    bool throw_in_call = false;                       // the fake call throws std::bad_alloc (after quarantine_in_call)
+    bool fast_quarantined() const noexcept { return quarantined; }
     int64_t position() const { return int64_t(fed.size()); }
     void reset() { fed.clear(); ++resets; }
     static void head(const int32_t* ids, int n, std::vector<float>& logits) {
@@ -73,6 +78,8 @@ struct FakeEngine {
                       const std::atomic<bool>* stop, FastPrefillInfo* info) {
         ++fast_calls;
         if (fast_sleep_ms) std::this_thread::sleep_for(std::chrono::milliseconds(fast_sleep_ms));
+        if (quarantine_in_call) quarantined = true;
+        if (throw_in_call) throw std::bad_alloc();
         FastPrefillInfo i;
         i.route = fast_route;
         i.passes = plan_passes;
@@ -254,6 +261,68 @@ int main() {
         bool threw = false;
         try { (void) run_one(q, e, req40, info, go); } catch (const std::exception& x) { threw = std::string(x.what()) == "fake broken"; }
         check(threw, "broken: throws the engine's error");
+    }
+    // 6b. broken with the serve's hook (set_on_broken, the quarantine exit): called once with the same text, before the
+    // throw (the request is still alive), and the throw follows as without it
+    {
+        FakeEngine e; e.fast_route = "broken";
+        Seq q(e, 4096, 16, {});
+        Trace info;
+        Driver d(e, cfg, [&](const std::string& s) { info.line(s); });
+        install(q, d);
+        int hooked = 0;
+        std::string seen;
+        d.set_on_broken([&](const std::string& m) { ++hooked; seen = m; });
+        bool threw = false;
+        try { (void) run_one(q, e, req40, info, go); } catch (const std::exception& x) { threw = std::string(x.what()) == "fake broken"; }
+        check(threw && hooked == 1 && seen == "fake broken", "broken + hook: the hook sees the error first, then the throw");
+    }
+    // 6c. quarantine with an exception in flight (the serve's set_on_quarantine): a std::bad_alloc from the fast call,
+    // from the INFO print after it, or a quarantine the route does not say - each reaches the fixed-text exit hook
+    // before anything else; not quarantined, the hook is never called and the exception goes on as before
+    {
+        static int exits = 0;
+        struct Hook { static void exit_now() noexcept { ++exits; } };
+        auto one = [&](bool in_call, bool throw_call, bool throw_print, const char* route, int& broken_hooks,
+                       std::string& what) {
+            exits = 0;
+            broken_hooks = 0;
+            what.clear();
+            FakeEngine e;
+            e.fast_route = route;
+            e.quarantine_in_call = in_call;
+            e.throw_in_call = throw_call;
+            Seq q(e, 4096, 16, {});
+            bool print_throws = false;
+            Driver d(e, cfg, [&](const std::string& s) {
+                if (print_throws && s.rfind("INFO fast_prefill_request", 0) == 0) throw std::bad_alloc();
+            });
+            install(q, d);
+            d.set_on_broken([&](const std::string&) { ++broken_hooks; });
+            d.set_on_quarantine(&Hook::exit_now);
+            print_throws = throw_print;
+            Trace info;
+            try { (void) run_one(q, e, req40, info, go); }
+            catch (const std::bad_alloc&) { what = "bad_alloc"; }
+            catch (const std::exception& x) { what = x.what(); }
+        };
+        int broken = 0;
+        std::string what;
+        one(true, true, false, "fast", broken, what);
+        check(exits >= 1 && what == "bad_alloc" && broken == 0,
+              "quarantined + bad_alloc from the call: the fixed-text exit hook first (" + what + ")");
+        one(true, false, true, "broken", broken, what);
+        check(exits >= 1 && what == "bad_alloc" && broken == 0,
+              "quarantined + bad_alloc from the INFO print (before the ERR text): the exit hook (" + what + ")");
+        one(true, false, false, "failed", broken, what);
+        check(broken == 1 && what == "fake failed",
+              "quarantined though the route says failed: reported as broken (on_broken, then the throw): " + what);
+        one(false, true, false, "fast", broken, what);
+        check(exits == 0 && what == "bad_alloc", "not quarantined + bad_alloc from the call: no exit hook, the throw goes on");
+        one(false, false, true, "fast", broken, what);
+        check(exits == 0 && what == "bad_alloc", "not quarantined + bad_alloc from the print: no exit hook");
+        one(false, false, false, "fast", broken, what);
+        check(exits == 0 && broken == 0 && what.empty(), "not quarantined, nothing thrown: the fast route as before");
     }
     // 7. short prompt, image, continued prompt: the hook is never asked
     {

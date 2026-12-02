@@ -47,7 +47,7 @@
   - 既定の `fp16` は従来と 100% ビット一致。
   - Group-32 `q8`（`544 B/row`）は潜在 KV の VRAM を **約 47% 削減**（128K で `+716 MiB` / 256K で `+1.4 GiB` 節約）しつつ Decode 帯域も改善（実測 `+7.7%`、KL `0.003–0.020`）。Group-32 `q4`（`288 B/row`）は **約 72% 削減**（128K で `+1.07 GiB` 節約）。
 - **コールドスタート高速化 & マルチスロット RAM プレフィックスキャッシュ**:
-  - `SEIDAN_COLD_OVERLAP=1` でアリーナ読込・ホストピン留め・V100 転送を並列オーバーラップし、起動時間を **約 42% 短縮**（`88.8s → 51.5s`、出力 100% ビット一致）。
+  - `SEIDAN_COLD_OVERLAP=1` で起動時のアリーナ読込と V100 転送をオーバーラップします。ホストのピン留めはアリーナ読込の開始前に完了するため、書込み中のページを登録することはありません。
   - `--prefix-cache-ram-gib 16` で会話ターン境界の KV/KDA 状態をホスト RAM に保持し、ロールバックや複数チャット切替を **約 2.45 倍** 高速化（トークン完全一致）。
   - opt-in の `--prefix-cache-auto-pin 1`（既定 OFF）では、会話やサブエージェントの間で共通の **共有プレフィックス**（システムプロンプトやツール定義）も保持します。同じプレフィックスを持つ 2 件目の要求で prefill を共有境界で分割し、その状態を RAM 予算の保護枠（`--prefix-cache-pin-gib`、既定 `min(25%, 8 GiB)`）に置くので、以降の会話は自分の suffix だけを prefill します。`--prefix-cache-report 1` でキャッシュの統計を `DONE`・`/metrics`・`/v1/status` に出し、`POST /v1/prefix_cache/clear`（`{"scope": "all"|"pins"|"turns"}`）で空にできます。キャッシュはエンジンのプロセス内だけにあり、エンジンの再起動で空になります。
 - **マルチ GPU 自動協調**:
@@ -102,6 +102,8 @@ cd Seidan
      - `[1]` OpenAI / Anthropic 互換 API サーバ起動（`http://127.0.0.1:8090/v1`）
      - `[2]` モデル・コンテキスト長・KV キャッシュ量子化（`fp16` / `q8` / `q4`）・Temperature / `top_p` / `top_k`・VRAM キャッシュ（`--cache-gib`）・ポート・V100 併用・Vision 設定の変更（`config/user_settings.json` へ保存）
      - `[3]` GPU / CUDA DLL / RAM / FastPF DLL SHA-256 / Vision / モデル整合性の環境診断
+   - `[Z]` では標準（FP16）と速度優先（Q8＋エンジン既定の v2_q）を選べます。現在のモデルのパックが準備済みなら維持します。CLI は `2_start_server.bat --auto-recommend --profile standard|speed --model keep|auto`（既定は `standard` と `keep`）です。
+   - 一次 GPU が CC 12.0 かつ 32000 MiB 以上の場合、Huihui の 256K プリセットは B2048 を使います。参照容量の 32607 MiB では、標準が IQ3 12.5 GiB / IQ2 14.25 GiB、速度優先が IQ3 14.0 GiB / IQ2 15.25 GiB です。起動前に搭載・空き VRAM を確認し、キャッシュを下げる場合は理由を表示します。
    - **サーバの停止・モデル解放（Unload）**: `2_start_server.bat` のコンソール画面で **`Ctrl+C`** を押すか、**ウィンドウをそのまま閉じる（`×`）** だけで停止できます。Windows Job Object により `seidan-serve.exe` ごと自動終了し、GPU VRAM とシステム RAM がすべて解放されます。
 
 ---
@@ -110,13 +112,14 @@ cd Seidan
 
 ランタイム設定および診断には `SEIDAN_*` プレフィックスを使用します（後方互換のため旧 `SPARSION_*` / `STRATA_GLM_*` / `STRATA_*` もフォールバック対応）：
 
-> **補足（`2_start_server.bat` 経由と直接起動の違い）:** `2_start_server.bat`（`scripts/launcher.py`）経由で起動する場合、`config/user_settings.json` および生成される `config/runtime-active.json` 内の CLI 引数・`env` 設定がシェル環境変数より優先されます。シェルの `SEIDAN_*` による直接上書きは、`seidan-serve` / `serve.server` を手動起動する場合に有効です（`SEIDAN_API_KEY` と `SEIDAN_METRICS_JSONL` は常に有効）。
+> **補足（`2_start_server.bat` 経由と直接起動の違い）:** `2_start_server.bat`（`scripts/launcher.py`）経由で起動する場合、`config/user_settings.json` および生成される `config/runtime-active.json` 内の CLI 引数・`env` 設定がシェル環境変数より優先されます。KDA の `auto` は下表の優先順位に従います。シェルの `SEIDAN_*` による直接上書きは、`seidan-serve` / `serve.server` を手動起動する場合に有効です（`SEIDAN_API_KEY` と `SEIDAN_METRICS_JSONL` は常に有効）。
 
 | 変数名 | 説明 |
 |---|---|
 | `SEIDAN_API_KEY` | `/v1/*` エンドポイントで要求する任意 API キー（`Authorization: Bearer ...` または `x-api-key`） |
 | `SEIDAN_METRICS_JSONL` | プライバシー配慮 JSONL テレメトリの出力パスまたは `1`/`0` |
 | `SEIDAN_PREFIX_DIAG` | プレフィックス再利用診断ログを有効化（`1`） |
+| `SEIDAN_KDA_GRAPH_KEYED` | `kda_graph_keyed=on/off` は実行時の `env` に `1/0` を設定し、シェル環境より優先します。既定の `auto` は一次 GPU が CC 12.0 の場合、IQ2 および量子化 KV の IQ3 に `env_defaults` へ `1` を設定します（IQ3 FP16 はエンジン既定を維持）。`auto` 時は親環境の `SEIDAN_KDA_GRAPH_KEYED`、`SPARSION_KDA_GRAPH_KEYED`、`STRATA_GLM_KDA_GRAPH_KEYED` の明示指定が優先されます（`0` や空文字も含む）。エンジンはこの順に読みます。`--graphs 0` でグラフは無効になります。 |
 | `SEIDAN_V100_GRAPH` | セカンダリ V100 階層での CUDA Graph キャプチャ（`1`/`0`） |
 | `SEIDAN_CACHE_DECAY` | `aged_lfu` エキスパートキャッシュの減衰係数（`0.50`–`0.999`） |
 | `SEIDAN_CACHE_TWO_SPEED` | 2 速度 Aged-LFU パラメータ（`fast,slow,weight`） |
@@ -127,13 +130,14 @@ cd Seidan
 | `SEIDAN_FAST_PREFILL_VISION_PREFIX` | ハイブリッド Vision Prefix Fast Prefill（`1`/`0`、CLI `--fast-prefill-vision-prefix` 優先） |
 | `SEIDAN_FAST_PREFILL_VISION_FULL` | DLL `_img_v1`/`_img_v2` 経由のフルプロンプト Vision Fast Prefill（`1`/`0`、CLI `--fast-prefill-vision-full` 優先） |
 | `SEIDAN_FASTPF_KV_IN_PLACE` | Fast Prefill からエンジンの FP16 MLA KV バッファへ直接書込（`1`/`0`。`launcher.py` は FP16 時に自動 ON、`--kv-cache-quant q8\|q4` 時は自動無効） |
-| `SEIDAN_COLD_OVERLAP` | コールドスタート時のアリーナ読込・V100 転送オーバーラップ（`1`/`0`、起動約 42% 短縮） |
+| `SEIDAN_COLD_OVERLAP` | コールドスタート時のアリーナ読込・V100 転送オーバーラップ（`1`/`0`） |
 | `SEIDAN_KV_CACHE_QUANT` | opt-in MLA 潜在 KV キャッシュ量子化（既定 `fp16`、`q8` または `q4`。CLI `--kv-cache-quant` 優先） |
 | `SEIDAN_PREFIX_CACHE_RAM_GIB` | ホスト RAM マルチスロット・プレフィックスキャッシュ上限 GiB（`0`–`128`。CLI `--prefix-cache-ram-gib` 優先） |
 | `SEIDAN_PREFIX_CACHE_AUTO_PIN` | opt-in の共有プレフィックス auto-pin（`1`/`0`、既定 `0`。RAM 予算 > 0 が必要で、0 のときは警告して無視。CLI `--prefix-cache-auto-pin` 優先） |
 | `SEIDAN_PREFIX_CACHE_PIN_*` | auto-pin の調整値（`_GIB`、`_MAX`、`_MIN_TOKENS`、`_MAX_SUFFIX`、`_ALIGN`、`_SNAP_WINDOW`、`_FIRST`、`_FIRST_MIN_SUFFIX`、`_HISTORY`、`_PROBATION`、`_HALF_LIFE`）。auto-pin が ON のときだけ読み、CLI `--prefix-cache-pin-*` 優先 |
 | `SEIDAN_PREFIX_CACHE_REPORT` | プレフィックスキャッシュの統計を `DONE` / `/metrics` / `/v1/status` に出す（`1`/`0`、既定は auto-pin と同じ値） |
 | `SEIDAN_PREFIX_CACHE_EVICT` | ターンエントリの追い出し順：`lru`（既定）または `lineage`（会話の古い祖先を先に） |
+| `SEIDAN_PREFIX_CACHE_KV_NATIVE` | `--kv-cache-quant q8\|q4` のとき、RAM プレフィックスキャッシュの潜在 KV 行を量子化形式のまま保持（F16 の `1024` ではなく `544` / `288 B/row`、復元時に再量子化しない）。`1`/`0`、既定 `1`。`fp16` では無効果。プレフィックスイメージのファイルは F16 のまま。CLI `--prefix-cache-kv-native` 優先 |
 | `SEIDAN_FAST_PREFILL_DEVICE` | Fast Prefill DLL を実行する CUDA デバイス番号の上書き指定（`sm_80/86/89/120`） |
 
 ---

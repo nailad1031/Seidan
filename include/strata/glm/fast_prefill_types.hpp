@@ -8,6 +8,7 @@
 // pi_open / pi_close / pi_error, and the v1/v2 borrowed run and serve-bound guard entry points.
 #pragma once
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -239,6 +240,173 @@ inline constexpr bool fast_kv_in_place_import_quant_matches(int armed_quant, int
            armed_quant == engine_kvq_mode;
 }
 
+/// The 3-way check import_prefix runs on a kv_in_place image: the mode armed by the in-flight fast prefill call (the
+/// mode it sent to the DLL), the mode the sink wrote into the image (meta kv_in_place_quant) and the engine's
+/// kv_cache_quant must be one and the same of 0 / 1 / 2.  image_tag == nullptr: the image has no such key, accepted
+/// only for fp16 (armed and engine both 0), the format such images had before the tag existed.  A key that is present
+/// must hold one digit: present but empty is refused for every mode (PrefixImage::find_meta tells the two apart).
+inline bool fast_kv_in_place_import_three_way(int armed_quant, const std::string* image_tag, int engine_kvq_mode) noexcept {
+    if (!fast_kv_in_place_import_quant_matches(armed_quant, engine_kvq_mode)) return false;
+    if (!image_tag) return armed_quant == kvq::kFp16;
+    if (image_tag->size() != 1 || (*image_tag)[0] < '0' || (*image_tag)[0] > '2') return false;
+    return int((*image_tag)[0] - '0') == armed_quant;
+}
+inline constexpr const char* kFastKvInPlaceQuantMeta = "kv_in_place_quant";
+
+/// The inputs of Engine::Impl::fast_kv_in_place_active, as values (the engine fills them; the host test sets them).
+struct FastKvInPlaceGate {
+    bool fast_on = false;
+    int api = 1, faces = 2, workspaces = kFastWorkspacesV1;
+    bool dll_kv_in_place = false;          ///< FastPrefillApi::has_kv_in_place()
+    bool has_mtp = false;                  ///< NextN loaded (the 12th MLA layer)
+    bool env_enabled = false;              ///< SEIDAN_FASTPF_KV_IN_PLACE=1
+    bool has_sink = false;                 ///< FastPrefillOptions::make_sink_kv_in_place set
+    int kvq_mode = 0;                      ///< the engine's kv_cache_quant
+    bool dll_supports_quant = false;       ///< FastPrefillApi::supports_kv_in_place_quant(kvq_mode)
+    bool policy_allows_quant = false;      ///< kv_in_place_quant_policy_allows(open-time policy, kvq_mode)
+};
+/// kv_in_place is active when every common condition holds; then fp16 needs nothing more (caps and policy never gate
+/// it) and q8 / q4 need both the DLL's caps bit and the open-time policy.
+inline bool fast_kv_in_place_active_eval(const FastKvInPlaceGate& g) noexcept {
+    if (!(g.fast_on && g.api == 2 && g.faces == 1 && g.workspaces == 1 && g.dll_kv_in_place && g.has_mtp &&
+          g.env_enabled && g.has_sink))
+        return false;
+    if (g.kvq_mode == kvq::kFp16) return true;
+    if (g.kvq_mode != kvq::kQ8 && g.kvq_mode != kvq::kQ4) return false;
+    return g.dll_supports_quant && g.policy_allows_quant;
+}
+
+// ---- prefix DLL v3.3 (opt-in, default OFF): weight borrowing, LtPlan reuse, IQ staging through the engine ------------
+// The DLL reports major.minor.features through p2_prefix_get_abi_v33 ([63:48] major, [47:32] minor, [31:0] features).
+// The engine accepts major == 3 && minor >= 3 and ignores unknown feature bits; any other major or minor < 3 means
+// "no v3.3" (every new feature off, the v3.2 entries as before).  The kv_in_place quant caps stay with
+// p2_prefix_kv_in_place_caps.  Records are naturally aligned; sizes and offsets are fixed below.
+inline constexpr uint32_t kFastAbiV33Major = 3, kFastAbiV33MinMinor = 3;
+inline constexpr uint32_t kFastFeatLtCache = 1u << 0;     ///< LtPlan descriptors / algorithms reused across calls
+inline constexpr uint32_t kFastFeatWeights = 1u << 1;     ///< the engine's resident weights borrowed (bind_weights)
+inline constexpr uint32_t kFastFeatIqRing = 1u << 2;      ///< pageable experts staged through the engine's CopyPool
+inline constexpr uint32_t kFastFeatKnownMask = kFastFeatLtCache | kFastFeatWeights | kFastFeatIqRing;
+
+inline constexpr uint32_t kFastWeightStorageDevice = 1;      ///< GGUF bytes as uploaded, on the engine's device
+inline constexpr uint32_t kFastWeightStorageBf16FromQ8 = 2;  ///< a Q8_0 tensor the engine expanded to BF16 at load
+inline constexpr uint32_t kFastWeightStorageHostEmbed = 3;   ///< the host token embedding (embd_host)
+inline constexpr uint32_t kFastWeightTableVersion = 1, kFastIqStageVersion = 1, kFastRunOptionsVersion = 1;
+inline constexpr uint32_t kFastWeightViewsMax = 2048, kFastWeightNameMax = 127;
+inline constexpr uint32_t kFastIqStageMaxSlots = 4;
+
+/// One tensor the engine lends: the exact GGUF name (name_bytes bytes, no NUL inside), the GGUF type (still Q8_0 = 8
+/// for storage 2), every ne[] (1s included), the row stride and the payload bytes, and where the payload is.
+struct FastWeightView33 {
+    uint32_t name_bytes, ggml_type, storage, flags;
+    uint64_t ne[4], row_bytes, bytes;
+    const char* name;
+    const void* data;
+};
+static_assert(sizeof(FastWeightView33) == 80, "FastWeightView33 is 80 B");
+static_assert(offsetof(FastWeightView33, storage) == 8 && offsetof(FastWeightView33, ne) == 16 &&
+              offsetof(FastWeightView33, row_bytes) == 48 && offsetof(FastWeightView33, bytes) == 56 &&
+              offsetof(FastWeightView33, name) == 64 && offsetof(FastWeightView33, data) == 72,
+              "FastWeightView33 offsets");
+
+/// The table bind_weights_v33 deep-copies (names and descriptors; the payloads stay the engine's).  metadata_sha256:
+/// the raw SHA-256 of the pack's glm_model.json, glm_tensors.tsv and glm_experts.tsv, in that order.
+struct FastWeightTable33 {
+    uint32_t size, version, count, device;
+    uint64_t generation;
+    uint8_t metadata_sha256[3][32];
+    const FastWeightView33* entries;
+};
+static_assert(sizeof(FastWeightTable33) == 128, "FastWeightTable33 is 128 B");
+static_assert(offsetof(FastWeightTable33, generation) == 16 && offsetof(FastWeightTable33, metadata_sha256) == 24 &&
+              offsetof(FastWeightTable33, entries) == 120, "FastWeightTable33 offsets");
+
+/// One pinned host slot of the IQ staging ring.
+struct FastStageSlot33 {
+    void* host;
+    uint64_t bytes;
+};
+static_assert(sizeof(FastStageSlot33) == 16 && offsetof(FastStageSlot33, bytes) == 8, "FastStageSlot33 is 16 B");
+
+/// The DLL's CPU fill of a pageable expert into a slot: synchronous, 0 = copied.  Called one at a time from a thread
+/// the DLL owns (not always the same OS thread); the engine guards it with a token, never with a thread id.
+using FastCopyFn33 = int (*)(void* user, void* dst, const void* src, uint64_t bytes);
+/// slot_count 1 (the dedicated staging cell) or 2..4 (plus unused engine stage cells).  copy == nullptr: memcpy.
+struct FastIqStage33 {
+    uint32_t size, version, slot_count, reserved;
+    const FastStageSlot33* slots;
+    void* user;
+    FastCopyFn33 copy;
+};
+static_assert(sizeof(FastIqStage33) == 40, "FastIqStage33 is 40 B");
+static_assert(offsetof(FastIqStage33, slots) == 16 && offsetof(FastIqStage33, user) == 24 &&
+              offsetof(FastIqStage33, copy) == 32, "FastIqStage33 offsets");
+
+/// run_borrowed_v33's options: flags = the requested feature bits (unknown bits and reserved != 0 are refused);
+/// weight_generation only with WEIGHTS, stage only with IQ_RING; images null = text, kv null = the arena path.
+struct FastRunOptions33 {
+    uint32_t size, version, flags, reserved;
+    uint64_t weight_generation;
+    const PrefixImageRows* images;
+    const PrefixKvInPlace* kv;
+    const FastIqStage33* stage;
+};
+static_assert(sizeof(FastRunOptions33) == 48, "FastRunOptions33 is 48 B");
+static_assert(offsetof(FastRunOptions33, weight_generation) == 16 && offsetof(FastRunOptions33, images) == 24 &&
+              offsetof(FastRunOptions33, kv) == 32 && offsetof(FastRunOptions33, stage) == 40,
+              "FastRunOptions33 offsets");
+
+using FastGetAbiV33Fn = uint64_t (*)();
+using FastBindWeightsV33Fn = int (*)(void* handle, const char* pack, const FastWeightTable33* table);
+using FastRunBorrowedV33Fn = int (*)(void* handle, const char* program, const char* pack, const int32_t* tokens,
+                                     int32_t total, const int32_t* passes, int32_t count, const char* report,
+                                     FastEmitFn emit, void* user, const PrefixBorrow* borrow, PrefixCompletion* done,
+                                     const FastRunOptions33* options);
+inline constexpr const char* kFastSymGetAbiV33 = "p2_prefix_get_abi_v33";
+inline constexpr const char* kFastSymBindWeightsV33 = "p2_prefix_bind_weights_v33";
+inline constexpr const char* kFastSymRunV33 = "p2_prefix_run_borrowed_v33";
+
+struct FastAbiV33 {
+    uint32_t major = 0, minor = 0, features = 0;
+};
+inline constexpr FastAbiV33 fast_abi_v33_decode(uint64_t v) noexcept {
+    return FastAbiV33{uint32_t((v >> 48) & 0xFFFFu), uint32_t((v >> 32) & 0xFFFFu), uint32_t(v & 0xFFFFFFFFu)};
+}
+inline constexpr uint64_t fast_abi_v33_encode(uint32_t major, uint32_t minor, uint32_t features) noexcept {
+    return (uint64_t(major & 0xFFFFu) << 48) | (uint64_t(minor & 0xFFFFu) << 32) | uint64_t(features);
+}
+inline constexpr bool fast_abi_v33_accepts(uint64_t v) noexcept {
+    return fast_abi_v33_decode(v).major == kFastAbiV33Major && fast_abi_v33_decode(v).minor >= kFastAbiV33MinMinor;
+}
+/// The features the engine may use: accepted version, known bits only.
+inline constexpr uint32_t fast_abi_v33_features(uint64_t v) noexcept {
+    return fast_abi_v33_accepts(v) ? (fast_abi_v33_decode(v).features & kFastFeatKnownMask) : 0u;
+}
+static_assert(fast_abi_v33_accepts(fast_abi_v33_encode(3, 3, 0)) && fast_abi_v33_accepts(fast_abi_v33_encode(3, 7, 0)) &&
+              !fast_abi_v33_accepts(fast_abi_v33_encode(3, 2, 7)) && !fast_abi_v33_accepts(fast_abi_v33_encode(4, 3, 7)),
+              "v3.3 version rule: major 3, minor >= 3");
+
+inline FastRunOptions33 fast_make_run_options33(uint32_t flags, uint64_t weight_generation, const PrefixImageRows* images,
+                                                const PrefixKvInPlace* kv, const FastIqStage33* stage) noexcept {
+    FastRunOptions33 o{};
+    o.size = uint32_t(sizeof(FastRunOptions33));
+    o.version = kFastRunOptionsVersion;
+    o.flags = flags;
+    o.weight_generation = (flags & kFastFeatWeights) ? weight_generation : 0;
+    o.images = images;
+    o.kv = kv;
+    o.stage = (flags & kFastFeatIqRing) ? stage : nullptr;
+    return o;
+}
+/// The engine-side copy of the DLL's argument rules (the engine checks what it sends; the DLL checks again).
+inline bool fast_run_options33_check(const FastRunOptions33& o, const char*& why) noexcept {
+    why = "";
+    if (o.size != sizeof(FastRunOptions33) || o.version != kFastRunOptionsVersion || o.reserved != 0) { why = "options_header"; return false; }
+    if (o.flags & ~kFastFeatKnownMask) { why = "options_flags"; return false; }
+    if (((o.flags & kFastFeatWeights) != 0) != (o.weight_generation != 0)) { why = "options_generation"; return false; }
+    if (((o.flags & kFastFeatIqRing) != 0) != (o.stage != nullptr)) { why = "options_stage"; return false; }
+    return true;
+}
+
 /// The DLL's function table.  v1's five are required; v2's two are optional (api 2 requires both); img_v1, chunk_iq, and
 /// kv_in_place (v3 / img_v2 / caps) are optional and never required (absent: old DLL behavior unchanged).
 struct FastPrefillApi {
@@ -260,11 +428,25 @@ struct FastPrefillApi {
     FastKvInPlaceCapsFn kv_in_place_caps_fn = nullptr;    // optional (absent on legacy DLLs)
     bool has_kv_in_place_caps_export = false;             // true iff p2_prefix_kv_in_place_caps symbol was resolved
     uint32_t kv_in_place_caps = 0;                        // probed bitmask when has_kv_in_place() && caps export present, else 0
+    FastGetAbiV33Fn get_abi_v33 = nullptr;                // v3.3 (optional): version and feature word
+    FastBindWeightsV33Fn bind_weights_v33 = nullptr;      // v3.3 (optional): WEIGHTS only
+    FastRunBorrowedV33Fn run_borrowed_v33 = nullptr;      // v3.3 (optional)
+    uint64_t abi_v33 = 0;                                 // get_abi_v33() when both it and the run resolved, else 0
+    uint32_t v33_features = 0;                            // accepted version: its known feature bits, else 0
     bool has_v1() const noexcept { return pi_open && pi_close && pi_error && run_borrowed_v1 && lease_guard_v1; }
     bool has_v2() const noexcept { return run_borrowed_v2 && lease_guard_v2; }
     bool has_img_v1() const noexcept { return run_borrowed_img_v1 != nullptr && has_v2(); }
     bool has_chunk_iq() const noexcept { return chunk_iq && has_v2(); }
     bool has_kv_in_place() const noexcept { return kv_in_place && has_v2() && run_borrowed_v3 != nullptr && run_borrowed_img_v2 != nullptr; }
+    /// v3.3: get_abi and the run resolved, version accepted, on top of the v2 pair.
+    bool has_v33() const noexcept { return has_v2() && get_abi_v33 && run_borrowed_v33 && fast_abi_v33_accepts(abi_v33); }
+    /// The v3.3 features the engine may request (WEIGHTS also needs the bind export).
+    uint32_t v33_usable() const noexcept {
+        if (!has_v33()) return 0u;
+        uint32_t f = v33_features & kFastFeatKnownMask;
+        if (!bind_weights_v33) f &= ~kFastFeatWeights;
+        return f;
+    }
     /// Returns true when the DLL supports kv_in_place for the requested kvq_mode (0=fp16, 1=q8, 2=q4).
     /// fp16 (mode 0) depends solely on has_kv_in_place() and never on caps; Q8/Q4 require the caps export and bit match.
     /// Unknown bits (bit >= 3) are ignored.
@@ -331,6 +513,18 @@ struct FastPrefillPassPlan {
     std::string reason;            ///< !ok: why (a short token)
 };
 
+/// Where a lent tensor's bytes came from: its manifest row (glm_tensors.tsv) and its shard (glm_model.json's list).
+struct FastTensorOrigin {
+    bool found = false;
+    uint32_t ggml_type = 0;
+    uint64_t ne[4] = {1, 1, 1, 1};
+    int32_t shard = -1;                           ///< the shard's index in the pack's shard list (-1: not known)
+    std::string shard_name, shard_path;           ///< its file name and its path (the engine normalizes it)
+    uint64_t offset = 0, bytes = 0;               ///< the tensor's offset in that shard and its bytes there
+};
+/// A pack's three metadata digests (glm_model.json, glm_tensors.tsv, glm_experts.tsv; raw SHA-256).
+using FastPackDigests = std::array<std::array<uint8_t, 32>, 3>;
+
 /// C2's program writer.  plan() is pure; write_program() writes the per-request PI_PREFILL_MODEL_V2 file (model.tsv)
 /// the DLL reads as its `program` argument (pi::Index).
 class FastPrefillPlanner {
@@ -352,6 +546,18 @@ public:
         return plan_for(n, lend_cap_bytes, allow_chunk_iq, max_passes);
     }
     virtual bool write_program(const std::string& path, const FastPrefillPassPlan& plan, std::string& err) const = 0;
+    /// prefix DLL v3.3 WEIGHTS: what this planner's programs are written from - the digests of the three metadata files
+    /// as it read them at open (false: it cannot show them) and its row for a tensor (found = false: none).  The
+    /// engine binds the weights only when these agree with the model as loaded; the defaults (test doubles, legacy
+    /// planners) show nothing, so WEIGHTS stays off with them.
+    virtual bool table_digests(FastPackDigests& out) const {
+        (void) out;
+        return false;
+    }
+    virtual FastTensorOrigin table_row(const std::string& name) const {
+        (void) name;
+        return FastTensorOrigin{};
+    }
 };
 
 /// C2's emit converter (convert_glmnext.py in C++).  emit() runs on the DLL thread during the call; finish() on the
@@ -366,6 +572,9 @@ public:
     /// W239 build 5 Part 3: true iff emit() checked the finiteness of every element finish() puts in the image (C2's
     /// EmitCollector does), so import may skip its second scan.  Default false (other sinks: the scan stays).
     virtual bool verified_finite() const noexcept { return false; }
+    /// The kv_in_place quant mode the engine sent to the DLL for this request (0 / 1 / 2), before the DLL runs.  A sink
+    /// that writes kv_in_place images records it as meta kv_in_place_quant; the default ignores it.
+    virtual void set_kv_in_place_quant(int mode) noexcept { (void) mode; }
 };
 
 /// The PrefixEmit the engine passes to the DLL: user is the request's FastPrefillSink.

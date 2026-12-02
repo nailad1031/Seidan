@@ -33,6 +33,14 @@
 //       the report lines.
 //   T13 2,000 pseudo-random requests (3 systems, 10 conversations, rollbacks, images, cancels, fast refused / failed,
 //       PCACHE CLEAR) with I1-I4, the oracle and the reuse definition checked after every request.
+// native q8 / q4 entries:
+//   the estimate (prefix_export_shape with the row bytes) covers every commit on the production layout: reserve_overrun 0,
+//      actual <= expected + max(2 MiB, expected / 64), short boundaries, NextN on / off, Turn / Pinned, f16 / q8 / q4.
+//   entry bytes at 128K / 256K and the slots of a 16 GiB budget (9/15/24, 4/8/13).
+//   single-format: put / commit refuse every other format (F16, q4, tags without rows, stride, kv_in_place, duplicates) as Invalid
+//      before any eviction, upgrade, promotion or accounting; the reservation is released once.
+//   fp16: --prefix-cache-kv-native is a no-op (estimate, entries, results, event line).
+//   2,000 operations on a q8 native cache with cache invariants after each.   the CLI / env value and the cache format helpers.
 #include "strata/glm/prefix_cache.hpp"
 #include "strata/glm/prefix_pin_planner.hpp"
 #include "serve_protocol.hpp"
@@ -2182,6 +2190,417 @@ static void test_t13_stress() {
     check(mismatches == 0 && inv_fail == 0 && def_fail == 0 && ok_runs > 1500 && pin_hits > 20, msg);
 }
 
+// ---- native q8 / q4 entries - estimate, slots, single-format, fp16 no-op, stress, CLI
+namespace native_kv {
+constexpr int kKda = 34, kTrunkMla = 11, kVocab = 154880, kHidden = 4096;
+constexpr uint64_t kGiB = uint64_t(1) << 30, kMiB = uint64_t(1) << 20;
+
+// The image Engine::export_prefix builds (engine.cu: the same arrays, shapes, meta and the native keys) plus serve's
+// tokens_sha256 / precision: 34 KDA layers, 11 trunk MLA caches (+ the NextN cache 45 with nextn), the latent as F16
+// [n,512] (mode 0) or native u8 [n,row_bytes(mode)], logits.  Data left unwritten (only the bytes are accounted).
+static PrefixImage export_like(int64_t n, bool nextn, int mode) {
+    PrefixImage img;
+    img.arrays.reserve(45 * 4 + 8);
+    const int64_t R = std::min<int64_t>(kPrefixRawRows, n);
+    auto mla = [&](int L) {
+        const std::string p = "mla/" + std::to_string(L) + "/";
+        if (mode) img.put(p + "latent", "u8", {n, kvq::row_bytes(mode)}, false);
+        else img.put(p + "latent", "f16", {n, 512}, false);
+        img.put(p + "pooled", "f16", {n / 4, 128}, false);
+        img.put(p + "raw_key", "f16", {R, 128}, false);
+        img.put(p + "raw_gate", "f16", {R, 128}, false);
+    };
+    int trunk = 0;
+    for (int il = 0; il < kKda + kTrunkMla; ++il) {
+        if (il % 4 == 3 && trunk < kTrunkMla) { mla(il); ++trunk; continue; }
+        const std::string p = "kda/" + std::to_string(il) + "/";
+        img.put(p + "state", "f32", {64, 128, 128}, false);
+        img.put(p + "hist", "f32", {3, 3, 8192}, false);
+    }
+    while (trunk < kTrunkMla) mla(100 + trunk++);
+    if (nextn) { mla(kPrefixNextN); img.put("hprev", "f32", {kHidden}, false); }
+    img.put("logits", "f32", {kVocab}, false);
+    img.meta = {{"position", std::to_string(n)}, {"mpos", nextn ? std::to_string(n) : "0"}, {"nextn", nextn ? "1" : "0"},
+                {"raw_rows", std::to_string(R)}, {"raw_begin", std::to_string(n - R)}, {"producer", "strata-glm-prod-export"},
+                {"layout", "prod-v1"}, {"dsa_raw_capacity", "0"}};
+    if (mode) {
+        img.meta.emplace_back("kv_cache_quant", kvq::name(mode));
+        img.meta.emplace_back("latent_row_bytes", std::to_string(kvq::row_bytes(mode)));
+        img.meta.emplace_back("latent_format", kvq::latent_format(mode));
+    }
+    std::vector<int32_t> ids(size_t(n), 7);
+    img.set("tokens_sha256", prefix_tokens_sha256(ids.data(), ids.size()));
+    img.set("precision", "exact");
+    return img;
+}
+static std::vector<int32_t> ids_of(int64_t n, int32_t salt) {
+    std::vector<int32_t> out(static_cast<size_t>(n), 0);
+    for (int64_t i = 0; i < n; ++i) out[size_t(i)] = int32_t((uint64_t(i) * 2654435761ull + uint64_t(uint32_t(salt)) * 97ull) % 150000ull);
+    return out;
+}
+static PrefixCacheConfig cfg16(uint8_t kv_quant) {
+    PrefixCacheConfig c;
+    c.budget_bytes = 16 * kGiB;
+    c.pin_budget_bytes = 4 * kGiB;
+    c.pin_max = 4;
+    c.block_hash = true;
+    c.kv_quant = kv_quant;
+    return c;
+}
+// serve.cpp: mla_caches counts every non-KDA layer of the model (11 trunk + NextN = 12) whether or not NextN is loaded
+static PrefixExportShape serve_shape(uint8_t kv_quant) {
+    return prefix_export_shape(kKda, kTrunkMla + 1, kVocab, kHidden, prefix_cache_latent_row_bytes(kv_quant));
+}
+// reserve -> commit as serve's pc_export_into; returns the committed entry bytes (0 on a refusal)
+static uint64_t reserve_commit(PrefixCache& c, int64_t n, bool nextn, int mode, PrefixEntryClass cls, const std::string& what) {
+    const PrefixExportShape sh = serve_shape(c.config().kv_quant);
+    const uint64_t expected = prefix_expected_bytes(n, sh);
+    const uint64_t margin = (std::max<uint64_t>)(2 * kMiB, expected / 64);
+    auto rv = c.reserve(expected, cls, cls == PrefixEntryClass::Pinned ? PrefixPinOrigin::First : PrefixPinOrigin::None, 1);
+    check(rv.status == PrefixCachePutStatus::Stored && rv.bytes == expected + margin, what + ": reserve");
+    const auto res = c.commit(rv, ids_of(n, int32_t(n)), {}, std::vector<float>(size_t(kVocab), 0.0f), export_like(n, nextn, mode),
+                              PrefixPrecision::Exact, 1);
+    const auto st = c.stats();
+    check(res.status == PrefixCachePutStatus::Stored, what + ": commit stored (" + prefix_cache_put_status_name(res.status) + ")");
+    check(res.overrun_bytes == 0 && st.reserve_overrun == 0, what + ": reserve_overrun == 0");
+    check(res.entry_bytes <= expected + margin, what + ": actual <= expected + max(2 MiB, expected / 64)");
+    check(st.reserved_turn == 0 && st.reserved_pin == 0 && !c.reservation_outstanding(), what + ": reservation released once");
+    if (nextn)   // the estimate counts exactly the exported caches: the reservation is not inflated beyond its margin
+        check(rv.bytes - res.entry_bytes <= margin + kMiB + uint64_t(n), what + ": over-reservation within margin + 1 MiB + n");
+    return res.status == PrefixCachePutStatus::Stored ? res.entry_bytes : 0;
+}
+}  // namespace native_kv
+
+static void test_native_kv() {
+    using namespace native_kv;
+    // ---- the CLI / env value and the cache format ----
+    check(parse_prefix_cache_kv_native("0", "--prefix-cache-kv-native") == 0 &&
+          parse_prefix_cache_kv_native("1", "--prefix-cache-kv-native") == 1, "parse 0 / 1");
+    for (const char* bad : {"2", "", " 1", "1 ", "true", "-1", "01"}) {
+        bool threw = false;
+        try { (void) parse_prefix_cache_kv_native(bad, "--prefix-cache-kv-native"); }
+        catch (const std::invalid_argument& e) { threw = has(e.what(), "--prefix-cache-kv-native must be 0 or 1"); }
+        check(threw, std::string("parse refuses '") + bad + "'");
+    }
+    check(resolve_prefix_cache_kv_native(-1, nullptr) && resolve_prefix_cache_kv_native(-1, ""), "default 1 (no env)");
+    check(!resolve_prefix_cache_kv_native(-1, "0") && resolve_prefix_cache_kv_native(-1, "1"), "env 0 / 1");
+    check(!resolve_prefix_cache_kv_native(0, "1") && resolve_prefix_cache_kv_native(1, "0"), "CLI wins over env");
+    {
+        bool threw = false;
+        try { (void) resolve_prefix_cache_kv_native(-1, "yes"); }
+        catch (const std::invalid_argument& e) { threw = has(e.what(), "SEIDAN_PREFIX_CACHE_KV_NATIVE"); }
+        check(threw, "an invalid env value refuses (named)");
+        threw = false;
+        try { (void) resolve_prefix_cache_kv_native(5, nullptr); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "an out-of-range CLI value refuses");
+    }
+    {   // the effective KV mode: fp16 never reads (nor refuses) the env; q8 / q4 keep default 1, CLI first, env refusal
+        bool ok = true;
+        for (const char* env : {"true", "yes", "2", "", "1", "0"}) {
+            for (int cli : {-1, 0, 1}) {
+                try { ok = ok && !resolve_prefix_cache_kv_native(cli, env, kvq::kFp16); }
+                catch (const std::exception&) { ok = false; }
+            }
+        }
+        try { ok = ok && !resolve_prefix_cache_kv_native(-1, nullptr, kvq::kFp16) && !resolve_prefix_cache_kv_native(-1, "true", 7); }
+        catch (const std::exception&) { ok = false; }
+        check(ok, "fp16: an inherited invalid SEIDAN_PREFIX_CACHE_KV_NATIVE (true / yes / 2) passes, result false");
+        check(resolve_prefix_cache_kv_native(-1, nullptr, kvq::kQ8) && resolve_prefix_cache_kv_native(-1, nullptr, kvq::kQ4) &&
+              !resolve_prefix_cache_kv_native(-1, "0", kvq::kQ8) && !resolve_prefix_cache_kv_native(0, "1", kvq::kQ4) &&
+              resolve_prefix_cache_kv_native(1, "0", kvq::kQ8), "q8 / q4: default 1, env 0, CLI wins over env");
+        for (int mode : {kvq::kQ8, kvq::kQ4}) {
+            bool threw = false;
+            try { (void) resolve_prefix_cache_kv_native(-1, "true", mode); }
+            catch (const std::invalid_argument& e) { threw = has(e.what(), "SEIDAN_PREFIX_CACHE_KV_NATIVE"); }
+            check(threw, std::string("") + kvq::name(mode) + ": an invalid env value still refuses");
+            bool cli_ok = false;
+            try { cli_ok = !resolve_prefix_cache_kv_native(0, "true", mode); } catch (const std::exception&) { cli_ok = false; }
+            check(cli_ok, std::string("") + kvq::name(mode) + ": an explicit CLI value is used without reading the env");
+        }
+    }
+    check(prefix_cache_kv_quant(true, 1) == 1 && prefix_cache_kv_quant(true, 2) == 2 && prefix_cache_kv_quant(false, 1) == 0 &&
+          prefix_cache_kv_quant(false, 2) == 0 && prefix_cache_kv_quant(true, 0) == 0 && prefix_cache_kv_quant(false, 0) == 0 &&
+          prefix_cache_kv_quant(true, 7) == 0, "cache format: native only for q8 / q4 with kv_native");
+    check(prefix_cache_latent_row_bytes(0) == 1024 && prefix_cache_latent_row_bytes(1) == 544 && prefix_cache_latent_row_bytes(2) == 288,
+          "latent row bytes 1024 / 544 / 288");
+
+    // ---- fp16 - the option is a no-op (the cache format, the estimate, the stored bytes and results) ----
+    {
+        const PrefixExportShape a = prefix_export_shape(kKda, 12, kVocab, kHidden);
+        const PrefixExportShape b = serve_shape(prefix_cache_kv_quant(true, 0)), c = serve_shape(prefix_cache_kv_quant(false, 0));
+        check(a.fixed_bytes == b.fixed_bytes && a.per_token_bytes == b.per_token_bytes && b.fixed_bytes == c.fixed_bytes &&
+              b.per_token_bytes == c.per_token_bytes && a.per_token_bytes == 12 * (1024 + 64) + 4 + 1,
+              "fp16: the estimate with native ON == OFF == the 4-argument call");
+        PrefixCache on(cfg16(prefix_cache_kv_quant(true, 0))), off(cfg16(prefix_cache_kv_quant(false, 0)));
+        const uint64_t e_on = reserve_commit(on, 4096, true, 0, PrefixEntryClass::Turn, "fp16 native ON");
+        const uint64_t e_off = reserve_commit(off, 4096, true, 0, PrefixEntryClass::Turn, "fp16 native OFF");
+        const auto p_on = on.put(ids_of(100, 1), {}, {0.0f}, export_like(100, true, 0), PrefixPrecision::Exact);
+        const auto p_off = off.put(ids_of(100, 1), {}, {0.0f}, export_like(100, true, 0), PrefixPrecision::Exact);
+        const auto s_on = on.stats(), s_off = off.stats();
+        check(e_on == e_off && e_on > 0 && p_on.status == p_off.status && p_on.entry_bytes == p_off.entry_bytes &&
+              s_on.used_bytes == s_off.used_bytes && s_on.slots == s_off.slots && s_on.saves == s_off.saves &&
+              PrefixCache::format_event_line("save", "x", s_on.used_bytes, s_on.slots, 100, 0.0) ==
+                  PrefixCache::format_event_line("save", "x", s_off.used_bytes, s_off.slots, 100, 0.0),
+              "fp16: entry bytes, results, stats and the event line are identical with native ON / OFF");
+    }
+
+    // ---- the estimate covers the commit (reserve_overrun == 0) on the production layout ----
+    for (int mode : {0, 1, 2}) {
+        for (bool nextn : {true, false}) {
+            for (int64_t n : {int64_t(1), int64_t(3), int64_t(4), int64_t(5), int64_t(8), int64_t(9), int64_t(63), int64_t(64),
+                              int64_t(65), int64_t(1000), int64_t(4097), int64_t(32768)}) {
+                for (PrefixEntryClass cls : {PrefixEntryClass::Turn, PrefixEntryClass::Pinned}) {
+                    if (cls == PrefixEntryClass::Pinned && n > 4097) continue;
+                    PrefixCache c(cfg16(uint8_t(mode)));
+                    char what[128];
+                    std::snprintf(what, sizeof what, "mode=%s nextn=%d n=%lld class=%s", mode ? kvq::name(mode) : "f16",
+                                  int(nextn), (long long) n, prefix_entry_class_name(cls));
+                    (void) reserve_commit(c, n, nextn, mode, cls, what);
+                    inv(c, what);
+                }
+            }
+        }
+    }
+    {   // with the F16 estimate for a native entry the reservation would be ~1.7x / 2.8x the entry: shown, then fixed
+        const int64_t n = 32768;
+        const uint64_t old_expected = prefix_expected_bytes(n, serve_shape(0));
+        const uint64_t q8_expected = prefix_expected_bytes(n, serve_shape(1)), q4_expected = prefix_expected_bytes(n, serve_shape(2));
+        check(old_expected - q8_expected == uint64_t(n) * 12 * (1024 - 544) && old_expected - q4_expected == uint64_t(n) * 12 * (1024 - 288),
+              "the native estimate drops exactly 12 x (1024 - row) bytes per token");
+    }
+
+    // ---- 128K / 256K bytes and slots at T = 16 GiB (expected slots: 9 / 15 / 24 and 4 / 8 / 13) ----
+    {
+        const int64_t n1 = 4096, n2 = 8192, n3 = 32768;
+        const int want128[3] = {9, 15, 24}, want256[3] = {4, 8, 13};
+        const double gib128[3] = {1.738, 1.034, 0.659}, gib256[3] = {3.332, 1.926, 1.176};
+        for (int mode : {0, 1, 2}) {
+            auto actual = [&](int64_t n) {
+                PrefixCache c(cfg16(uint8_t(mode)));
+                const auto r = c.put(ids_of(n, 3), {}, std::vector<float>(size_t(kVocab), 0.0f), export_like(n, true, mode), PrefixPrecision::Exact);
+                return r.status == PrefixCachePutStatus::Stored ? r.entry_bytes : 0;
+            };
+            const uint64_t a1 = actual(n1), a2 = actual(n2), a3 = actual(n3);
+            const uint64_t step = a2 - a1;                       // per 4096 tokens: 12 x (row + 64) + 4 ids, + 512 B block hash
+            auto pred_at = [&](int64_t n) { return a1 + step * uint64_t((n - n1) / (n2 - n1)); };
+            check(a1 && a2 && a3 == pred_at(n3) && step == uint64_t(n2 - n1) * (12 * (uint64_t(kvq::row_bytes(mode)) + 64) + 4) + 512,
+                  std::string("") + kvq::name(mode) + ": entry bytes affine in n (checked at 32K), 12 x (row + 64) + 4 + 1/8 B per token");
+            for (int which = 0; which < 2; ++which) {
+                const int64_t n = which ? 262144 : 131072;
+                const uint64_t pred = pred_at(n);
+                const uint64_t expected = prefix_expected_bytes(n, serve_shape(uint8_t(mode)));
+                const uint64_t margin = (std::max<uint64_t>)(2 * kMiB, expected / 64);
+                const double gib = double(pred) / double(kGiB);
+                const int slots = int((16 * kGiB) / pred);
+                char what[180];
+                std::snprintf(what, sizeof what, "%s n=%lld: %.3f GiB (table %.3f), %d slots in 16 GiB (table %d), within the estimate",
+                              kvq::name(mode), (long long) n, gib, which ? gib256[mode] : gib128[mode], slots,
+                              which ? want256[mode] : want128[mode]);
+                std::printf("%s\n", what);
+                check(pred <= expected + margin && std::fabs(gib - (which ? gib256[mode] : gib128[mode])) < 0.002 &&
+                          slots == (which ? want256[mode] : want128[mode]), what);
+            }
+        }
+    }
+
+    // ---- single-format - a cache refuses every image of another format, before any change ----
+    {
+        PrefixCacheConfig c8 = cfg16(1);
+        c8.budget_bytes = 64 * kMiB;
+        c8.pin_budget_bytes = 16 * kMiB;
+        auto small_native = [](int64_t n, int mode) {           // a small q8 / q4 image (2 latents + a blob)
+            PrefixImage im;
+            im.put("mla/3/latent", "u8", {n, kvq::row_bytes(mode)}, false);
+            im.put("mla/45/latent", "u8", {n, kvq::row_bytes(mode)}, false);
+            im.put("blob", "f32", {int64_t(256 * 1024)}, false);
+            im.meta = {{"position", std::to_string(n)}, {"kv_cache_quant", kvq::name(mode)},
+                       {"latent_row_bytes", std::to_string(kvq::row_bytes(mode))}, {"latent_format", kvq::latent_format(mode)}};
+            return im;
+        };
+        auto small_f16 = [](int64_t n) {
+            PrefixImage im;
+            im.put("mla/3/latent", "f16", {n, 512}, false);
+            im.put("blob", "f32", {int64_t(256 * 1024)}, false);
+            im.meta = {{"position", std::to_string(n)}};
+            return im;
+        };
+        std::vector<std::pair<std::string, PrefixImage>> wrong;
+        wrong.push_back({"F16 payload", small_f16(64)});
+        wrong.push_back({"native q4", small_native(64, 2)});
+        { auto im = small_f16(64); im.set("kv_cache_quant", "q8"); im.set("latent_row_bytes", "544"); im.set("latent_format", "kvq-g32-f16scale-v1");
+          wrong.push_back({"q8 tags on an F16 latent", im}); }
+        { auto im = small_native(64, 1); im.meta.resize(1); wrong.push_back({"untagged u8 latent", im}); }
+        { auto im = small_native(64, 1); im.arrays[0].shape = {64, 288}; im.arrays[0].data.resize(64 * 288);
+          wrong.push_back({"q8 tags with a 288-byte stride", im}); }
+        { auto im = small_native(64, 1); im.set("latent_format", "kvq-g32-f16scale-v2"); wrong.push_back({"unknown latent_format", im}); }
+        { auto im = small_native(64, 1); im.set("kv_in_place", "1"); wrong.push_back({"native + kv_in_place", im}); }
+        { auto im = small_f16(64); im.arrays.clear(); im.put("blob", "f32", {16}); im.set("kv_in_place", "1"); wrong.push_back({"kv_in_place", im}); }
+        { auto im = small_native(64, 1); im.arrays.push_back(im.arrays[2]); wrong.push_back({"duplicate array", im}); }
+        { auto im = small_native(64, 1); im.meta.emplace_back("kv_cache_quant", "q8"); wrong.push_back({"duplicate kv_cache_quant", im}); }
+        { auto im = small_native(64, 1); im.arrays[2].data.pop_back(); wrong.push_back({"short payload", im}); }
+        // shapes whose byte count would wrap size_t (2^59 x 544 = 17 x 2^64 -> 0 with an empty payload), negative
+        // dimensions and a native latent of 0 rows
+        { auto im = small_native(64, 1); im.arrays[0].shape = {int64_t(1) << 59, 544}; im.arrays[0].data.clear();
+          wrong.push_back({"native latent [2^59, 544] (byte count wraps to 0)", im}); }
+        { auto im = small_native(64, 1); im.arrays[2].shape = {int64_t(1) << 62}; im.arrays[2].data.clear();
+          wrong.push_back({"f32 [2^62] (byte count wraps to 0)", im}); }
+        { auto im = small_native(64, 1); im.arrays[2].shape = {int64_t(1) << 31, int64_t(1) << 31, 4}; im.arrays[2].data.clear();
+          wrong.push_back({"f32 [2^31, 2^31, 4] (byte count wraps to 0)", im}); }
+        { auto im = small_native(64, 1); im.arrays[0].shape = {-1, 544}; im.arrays[0].data.clear();
+          wrong.push_back({"native latent [-1, 544]", im}); }
+        { auto im = small_native(64, 1); im.arrays[2].shape = {-2, -131072}; wrong.push_back({"f32 [-2, -131072] (negative dimensions)", im}); }
+        { auto im = small_native(64, 1); im.arrays[0].shape = {0, 544}; im.arrays[0].data.clear();
+          wrong.push_back({"native latent [0, 544]", im}); }
+        { auto im = small_native(64, 1); for (int k = 0; k < 2; ++k) { im.arrays[size_t(k)].shape = {0, 544}; im.arrays[size_t(k)].data.clear(); }
+          wrong.push_back({"every native latent [0, 544]", im}); }
+        for (auto& w : wrong) {
+            PrefixCache c(c8);
+            const auto keep = c.put(ids_of(64, 1), {}, {0.0f}, small_native(64, 1), PrefixPrecision::Exact);   // a right one
+            const auto keep2 = c.put(ids_of(64, 2), {}, {0.0f}, small_native(64, 1), PrefixPrecision::FastPrefillApprox);
+            const auto s0 = c.stats();
+            // put: Invalid, nothing evicted (also for the equivalent Approx entry it would otherwise upgrade)
+            const auto r1 = c.put(ids_of(64, 2), {}, {0.0f}, w.second, PrefixPrecision::Exact);
+            const auto r2 = c.put(ids_of(4096, 3), {}, {0.0f}, w.second, PrefixPrecision::Exact);
+            const auto s1 = c.stats();
+            check(keep.status == PrefixCachePutStatus::Stored && keep2.status == PrefixCachePutStatus::Stored &&
+                  r1.status == PrefixCachePutStatus::Invalid && r2.status == PrefixCachePutStatus::Invalid && r1.evicted.empty() &&
+                  r2.evicted.empty() && s1.used_bytes == s0.used_bytes && s1.slots == s0.slots && s1.evictions == s0.evictions &&
+                  c.find_by_id(keep.id) && c.find_by_id(keep2.id) && c.find_by_id(keep2.id)->precision == PrefixPrecision::FastPrefillApprox,
+                  "put refuses " + w.first + ": Invalid, nothing evicted or upgraded");
+            // commit after a reservation that already evicted (reserve's own effect is not undone)
+            auto rv = c.reserve(60 * kMiB, PrefixEntryClass::Turn, PrefixPinOrigin::None, 1);
+            const PrefixCachePutStatus rv_status = rv.status;      // commit consumes it (status Invalid afterwards)
+            const auto s2 = c.stats();
+            const auto r3 = c.commit(rv, ids_of(64, 2), {}, {0.0f}, w.second, PrefixPrecision::Exact, 1);
+            const auto s3 = c.stats();
+            check(rv_status == PrefixCachePutStatus::Stored && rv.status == PrefixCachePutStatus::Invalid && !rv.evicted.empty() && r3.status == PrefixCachePutStatus::Invalid &&
+                  r3.evicted.empty() && r3.demoted.empty() && r3.overrun_bytes == 0 && s3.reserve_overrun == s2.reserve_overrun &&
+                  !c.reservation_outstanding() && s3.reserved_turn == 0 && s3.reserved_pin == 0 && s3.used_bytes == s2.used_bytes &&
+                  s3.slots == s2.slots && s3.evictions == s2.evictions,
+                  "commit (Turn, after reserve evicted) refuses " + w.first + ": Invalid, reservation released once, nothing more changed");
+            inv(c, "invariants after " + w.first);
+            // a Pinned reservation whose equivalent Turn entry exists: no promotion on a refused commit
+            PrefixCache d(c8);
+            const auto t = d.put(ids_of(64, 9), {}, {0.0f}, small_native(64, 1), PrefixPrecision::Exact);
+            auto pv = d.reserve(4 * kMiB, PrefixEntryClass::Pinned, PrefixPinOrigin::First, 1);
+            const PrefixCachePutStatus pv_status = pv.status;
+            const auto r4 = d.commit(pv, ids_of(64, 9), {}, {0.0f}, w.second, PrefixPrecision::Exact, 1);
+            const auto s4 = d.stats();
+            check(t.status == PrefixCachePutStatus::Stored && pv_status == PrefixCachePutStatus::Stored &&
+                  r4.status == PrefixCachePutStatus::Invalid && s4.pins == 0 && s4.pin_promotions == 0 && s4.reserved_pin == 0 &&
+                  !d.reservation_outstanding() && d.find_by_id(t.id) && d.find_by_id(t.id)->cls == PrefixEntryClass::Turn,
+                  "commit (Pinned) refuses " + w.first + ": no promotion of the equivalent Turn entry");
+            // a second commit of the consumed reservation is Invalid too (released exactly once)
+            const auto r5 = d.commit(pv, ids_of(64, 9), {}, {0.0f}, small_native(64, 1), PrefixPrecision::Exact, 1);
+            check(r5.status == PrefixCachePutStatus::Invalid && d.stats().reserved_pin == 0, "the consumed reservation cannot commit again");
+        }
+        {   // the right formats are stored: q8 cache <- q8, fp16 cache <- F16, q4 cache <- q4
+            PrefixCache c(c8);
+            PrefixCacheConfig c0 = c8, c4 = c8;
+            c0.kv_quant = 0;
+            c4.kv_quant = 2;
+            PrefixCache f(c0), q(c4);
+            check(c.put(ids_of(64, 1), {}, {0.0f}, small_native(64, 1), PrefixPrecision::Exact).status == PrefixCachePutStatus::Stored &&
+                  f.put(ids_of(64, 1), {}, {0.0f}, small_f16(64), PrefixPrecision::Exact).status == PrefixCachePutStatus::Stored &&
+                  q.put(ids_of(64, 1), {}, {0.0f}, small_native(64, 2), PrefixPrecision::Exact).status == PrefixCachePutStatus::Stored &&
+                  f.put(ids_of(64, 2), {}, {0.0f}, small_native(64, 1), PrefixPrecision::Exact).status == PrefixCachePutStatus::Invalid &&
+                  q.put(ids_of(64, 2), {}, {0.0f}, small_native(64, 1), PrefixPrecision::Exact).status == PrefixCachePutStatus::Invalid,
+                  "each cache stores exactly its own format (fp16 / q8 / q4)");
+            // a short image's 0-row pooled array (n / 4 == 0) stays valid next to native latents of n > 0 rows
+            auto im = small_native(3, 1);
+            im.put("mla/3/pooled", "f16", {0, 128});
+            im.put("mla/45/pooled", "f16", {0, 128});
+            check(c.put(ids_of(3, 5), {}, {0.0f}, im, PrefixPrecision::Exact).status == PrefixCachePutStatus::Stored,
+                  "a 0-row pooled array of a short native image is stored");
+        }
+        {   // a PrefixCacheConfig kv_quant outside 0..2 accepts nothing
+            PrefixCacheConfig bad = c8;
+            bad.kv_quant = 3;
+            PrefixCache c(bad);
+            check(c.put(ids_of(64, 1), {}, {0.0f}, small_f16(64), PrefixPrecision::Exact).status == PrefixCachePutStatus::Invalid,
+                  "an unknown cache kv_quant refuses every image");
+        }
+    }
+
+    // ---- 2,000 pseudo-random operations on a q8 native cache: cache invariants after each ----
+    {
+        PrefixCacheConfig cs = cfg16(1);
+        cs.budget_bytes = 48 * kMiB;
+        cs.pin_budget_bytes = 12 * kMiB;
+        cs.pin_max = 3;
+        PrefixCache c(cs);
+        std::mt19937 rng(20261128);
+        std::vector<std::vector<int32_t>> seen;
+        std::vector<uint64_t> ids_stored;
+        auto img_of = [](int64_t n, int mode, bool f16) {
+            PrefixImage im;
+            if (f16) im.put("mla/3/latent", "f16", {n, 512}, false);
+            else {
+                im.put("mla/3/latent", "u8", {n, kvq::row_bytes(mode)}, false);
+                im.put("mla/45/latent", "u8", {n, kvq::row_bytes(mode)}, false);
+                im.meta = {{"kv_cache_quant", kvq::name(mode)}, {"latent_row_bytes", std::to_string(kvq::row_bytes(mode))},
+                           {"latent_format", kvq::latent_format(mode)}};
+            }
+            im.put("blob", "f32", {int64_t(64 * 1024)}, false);
+            return im;
+        };
+        bool ok = true, i5 = true;
+        uint64_t invalid = 0, stored = 0, refused_wrong = 0;
+        for (int i = 0; i < 2000 && ok; ++i) {
+            const uint64_t now = uint64_t(i) + 1;
+            const int op = int(rng() % 100);
+            const int64_t n = 64 + int64_t(rng() % 8192);
+            const int32_t salt = int32_t(rng() % 40);
+            const bool wrong = rng() % 7 == 0;
+            const PrefixImage im = wrong ? img_of(n, rng() % 2 ? 2 : 1, rng() % 2 == 0) : img_of(n, 1, false);
+            const bool wrong_fmt = wrong && !prefix_cache_format_ok(im, 1);
+            const auto s0 = c.stats();
+            if (op < 40) {
+                const auto r = c.put(ids_of(n, salt), {}, {0.0f}, im, rng() % 4 ? PrefixPrecision::Exact : PrefixPrecision::FastPrefillApprox);
+                if (r.status == PrefixCachePutStatus::Stored || r.status == PrefixCachePutStatus::UpgradedExact) { ++stored; ids_stored.push_back(r.id); }
+                if (r.status == PrefixCachePutStatus::Invalid) ++invalid;
+                if (wrong_fmt) {
+                    const auto s1 = c.stats();
+                    ++refused_wrong;
+                    ok = ok && r.status == PrefixCachePutStatus::Invalid && s1.used_bytes == s0.used_bytes && s1.slots == s0.slots;
+                }
+            } else if (op < 75) {
+                const PrefixEntryClass cls = rng() % 3 == 0 ? PrefixEntryClass::Pinned : PrefixEntryClass::Turn;
+                const uint64_t expected = uint64_t(n) * 2 * 544 + 256 * 1024 + 4096;
+                auto rv = c.reserve(expected, cls, cls == PrefixEntryClass::Pinned ? PrefixPinOrigin::Lcp : PrefixPinOrigin::None, now);
+                if (rv.status == PrefixCachePutStatus::Stored) {
+                    if (rng() % 10 == 0) c.cancel(rv);
+                    else {
+                        const auto s1 = c.stats();
+                        const auto r = c.commit(rv, ids_of(n, salt), {}, {0.0f}, im, PrefixPrecision::Exact, now);
+                        if (r.status == PrefixCachePutStatus::Stored || r.status == PrefixCachePutStatus::UpgradedExact) { ++stored; ids_stored.push_back(r.id); }
+                        if (wrong_fmt) {
+                            const auto s2 = c.stats();
+                            ++refused_wrong;
+                            ok = ok && r.status == PrefixCachePutStatus::Invalid && s2.used_bytes == s1.used_bytes && s2.slots == s1.slots &&
+                                 s2.pins == s1.pins && !c.reservation_outstanding();
+                        }
+                    }
+                }
+            } else if (op < 95) {
+                (void) c.best_match(ids_of(n + int64_t(rng() % 64), salt), {}, true, 0);
+            } else if (op < 98) {
+                if (!ids_stored.empty()) (void) c.promote_to_pin(ids_stored[rng() % ids_stored.size()], PrefixPinOrigin::Promoted, now);
+            } else {
+                c.clear(rng() % 2 ? PrefixClearScope::Turns : PrefixClearScope::Pins);
+            }
+            std::string why;
+            ok = ok && c.check_invariants(&why) && !c.reservation_outstanding();
+            if (!ok) std::fprintf(stderr, "step %d op %d: %s\n", i, op, why.c_str());
+            for (uint64_t id : ids_stored)
+                if (const PrefixCacheEntry* e = c.find_by_id(id)) i5 = i5 && prefix_cache_format_ok(e->image, 1);
+        }
+        std::printf("stress: stored %llu, invalid %llu (wrong format %llu), slots %zu, pins %zu\n", (unsigned long long) stored,
+                    (unsigned long long) invalid, (unsigned long long) refused_wrong, c.slots(), c.pins());
+        check(ok && i5 && stored > 100 && refused_wrong > 50, "2,000 operations on a q8 native cache: budget invariants and single-format after each");
+    }
+}
+
 int main() {
     try {
         test_cli_env_and_default_off();
@@ -2198,6 +2617,7 @@ int main() {
         test_t10_vision();
         test_t12_off_unchanged();
         test_t13_stress();
+        test_native_kv();                       // native KV:-native
     } catch (const std::exception& e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION after %d checks: %s\n", g_checks, e.what());
         return 1;

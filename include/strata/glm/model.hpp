@@ -97,6 +97,9 @@ public:
     void print_summary() const;
 
     std::filesystem::path pack_directory;
+    /// Lower-case hex SHA-256 of glm_model.json, glm_tensors.tsv and glm_experts.tsv as this load read and parsed them
+    /// (the bytes the tensor rows below came from).
+    std::array<std::string, 3> metadata_sha256;
     Hparams hparams;
     std::string architecture, chat_template;
     TokenizerInfo tokenizer;

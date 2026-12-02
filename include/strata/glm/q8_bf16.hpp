@@ -15,12 +15,30 @@ inline uint16_t f32_to_bf16_rne(float f) {
     u += 0x7fffu + ((u >> 16) & 1u);
     return (uint16_t) (u >> 16);
 }
-/// n values (a multiple of 32) from n / 32 Q8_0 blocks of 34 bytes into dst.
-inline void q8_0_to_bf16(const uint8_t* src, uint64_t n, uint16_t* dst) {
+/// The FP16 scale d of one Q8_0 block is finite: its exponent bits are not all ones.
+inline bool q8_0_block_scale_finite(const uint8_t* block) noexcept {
+    uint16_t d;
+    std::memcpy(&d, block, 2);
+    return (d & 0x7C00u) != 0x7C00u;
+}
+/// n values (a multiple of 32) from n / 32 Q8_0 blocks of 34 bytes into dst.  Returns true when every block's FP16
+/// scale d was finite, found in the same pass (the expansion reads each d anyway): a finite d maps to the same BF16 the
+/// prefix DLL's own Q8_0 -> BF16 gives, and only a NaN / Inf d can make the two differ (the engine records the result
+/// as the tensor's provenance; the bytes are gone after the expansion).
+inline bool q8_0_to_bf16(const uint8_t* src, uint64_t n, uint16_t* dst) {
     float v[32];
+    bool finite = true;
     for (uint64_t k = 0; k < n / 32; ++k) {
+        finite = q8_0_block_scale_finite(src + k * 34) && finite;
         strata::dequantize_q8_0(src + k * 34, v);
         for (int j = 0; j < 32; ++j) dst[k * 32 + (uint64_t) j] = f32_to_bf16_rne(v[j]);
     }
+    return finite;
+}
+/// The same rule as a scan of its own (the host test's reference for the result q8_0_to_bf16 returns).
+inline bool q8_0_scales_finite(const uint8_t* src, uint64_t n) noexcept {
+    for (uint64_t k = 0; k < n / 32; ++k)
+        if (!q8_0_block_scale_finite(src + k * 34)) return false;
+    return true;
 }
 }  // namespace strata::glm

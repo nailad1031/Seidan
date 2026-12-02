@@ -1,15 +1,19 @@
 // src/glm/kv_quant_test.cpp - strata-glm-kv-quant-test: host-only checks of the opt-in MLA latent KV cache
 // quantization (include/strata/glm/kv_quant.hpp).  No GPU, no model.
 //
-//  1. layout: bytes per row, 32-byte strides, VRAM at 128K / 256K for the 13 MLA caches (12 trunk + NextN)
+//  1. layout: bytes per row, 32-byte strides, latent bytes at 128K / 256K (arithmetic for 13 caches; production has 12 MLA
+//     caches = 11 trunk + NextN)
 //  2. F16 conversion: the host float_to_half is IEEE RNE (exhaustive half round trip, ties, subnormals, overflow)
 //  3. q8 / q4 round trip on realistic latent rows (Gaussian x per-channel gain, plus outlier channels): max abs error,
 //     RMSE, SQNR, cosine; and the attention-level effect on one head (softmax KL, o_lat cosine) vs the fp16 cache
 //  4. export -> import idempotence (quantize(f16(dequantize(row))) == row), the PrefixImage interoperability path
 //  5. elastic_fine / W14 context segment math with the quantized strides (fp16 == the legacy formula)
 //  6. CLI / env parsing and resolution, fp16 default invariance (EngineOptions, DsaCache defaults)
+//  7. native KV native q8 / q4 PrefixImage rows (latent_format, row_valid on every quantizer output, the 11 trunk +
+//     NextN latents through prefix_image_check_layout of an engine layout and back byte for byte, vs the F16 path)
 #include "strata/glm/kv_quant.hpp"
 #include "strata/glm/dsa.hpp"
+#include "strata/glm/prefix_image.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -514,6 +518,102 @@ void test_phase3_vector_unpack() {
     }
 }
 
+// ------------------------------------------------------------------------------------------------------ 7 native KV
+void test_native_rows() {
+    CHECK(std::strcmp(kvq::latent_format(kvq::kQ8), "kvq-g32-f16scale-v1") == 0);
+    CHECK(std::strcmp(kvq::latent_format(kvq::kQ4), "kvq-g32-f16scale-v1") == 0);
+    CHECK(std::strcmp(kvq::latent_format(kvq::kFp16), "") == 0);
+    // every quantizer output row is valid (also all-zero rows, outliers), q8 never produces 0x80
+    for (int m : {kvq::kQ8, kvq::kQ4}) {
+        const std::vector<float> x = make_rows(4096, true, 31u);
+        std::vector<uint8_t> b;
+        (void) quant_cache(x, m, &b);
+        const size_t rb = size_t(kvq::row_bytes(m));
+        int64_t bad = 0;
+        for (int r = 0; r < 4096; ++r) bad += !kvq::row_valid(b.data() + size_t(r) * rb, m);
+        CHECK(bad == 0);
+        std::vector<float> z(kLatent, 0.0f), big(kLatent, 0.0f);
+        for (int j = 0; j < kLatent; j += 7) big[j] = (j % 2 ? -1.0f : 1.0f) * 60000.0f;
+        std::vector<uint8_t> row(rb);
+        kvq::quantize_row(z.data(), row.data(), m);
+        CHECK(kvq::row_valid(row.data(), m));
+        kvq::quantize_row(big.data(), row.data(), m);
+        CHECK(kvq::row_valid(row.data(), m));
+        if (m == kvq::kQ8) CHECK(std::memchr(row.data(), 0x80, kLatent) == nullptr);
+    }
+    CHECK(!kvq::row_valid(std::vector<uint8_t>(1024, 0).data(), kvq::kFp16));
+    CHECK(!kvq::row_valid(std::vector<uint8_t>(1024, 0).data(), 3));
+    // the engine layout (34 KDA, 11 trunk MLA + NextN, real geometry but n small): native rows go through the layout
+    // check and come back byte for byte (the bit-exact restore the engine's plain H2D gives); the F16 path does not
+    const int64_t n = 517;
+    PrefixLayout lay;
+    for (int il = 0; il < 45; ++il) (il % 4 == 3 && lay.mla.size() < 11 ? lay.mla : lay.kda).push_back(il);
+    lay.nextn = true;
+    lay.kda_heads = 2; lay.kda_dim = 4; lay.kda_inner = 8; lay.embd = 8; lay.vocab = 16;   // small KDA / hprev (bytes only)
+    for (int m : {kvq::kQ8, kvq::kQ4}) {
+        lay.kv_quant = m;
+        lay.latent_row_bytes = kvq::row_bytes(m);
+        const size_t rb = size_t(kvq::row_bytes(m));
+        std::vector<int> mla = lay.mla;
+        mla.push_back(kPrefixNextN);
+        std::vector<std::vector<uint8_t>> device(mla.size());   // the "device" latent caches
+        PrefixImage img;
+        std::vector<int32_t> ids(size_t(n), 5);
+        const int64_t R = std::min<int64_t>(8, n);
+        img.meta = {{"position", std::to_string(n)}, {"mpos", std::to_string(n)}, {"nextn", "1"}, {"raw_rows", std::to_string(R)},
+                    {"raw_begin", std::to_string(n - R)}, {"tokens_sha256", prefix_tokens_sha256(ids.data(), ids.size())},
+                    {"producer", "test"}, {"layout", "prod-v1"}, {"kv_cache_quant", kvq::name(m)},
+                    {"latent_row_bytes", std::to_string(rb)}, {"latent_format", kvq::latent_format(m)}};
+        for (int L : lay.kda) {
+            img.put("kda/" + std::to_string(L) + "/state", "f32", {lay.kda_heads, lay.kda_dim, lay.kda_dim});
+            img.put("kda/" + std::to_string(L) + "/hist", "f32", {3, 3, lay.kda_inner});
+        }
+        for (size_t k = 0; k < mla.size(); ++k) {
+            (void) quant_cache(make_rows(int(n), true, 100u + uint32_t(k) + uint32_t(m) * 50u), m, &device[k]);
+            const std::string p = "mla/" + std::to_string(mla[k]) + "/";
+            auto& a = img.put(p + "latent", "u8", {n, int64_t(rb)}, false);
+            std::memcpy(a.data.data(), device[k].data(), a.data.size());       // export: one D2H of the stored rows
+            img.put(p + "pooled", "f16", {n / 4, lay.idx});
+            img.put(p + "raw_key", "f16", {R, lay.idx});
+            img.put(p + "raw_gate", "f16", {R, lay.idx});
+        }
+        img.put("hprev", "f32", {lay.embd});
+        img.put("logits", "f32", {lay.vocab});
+        bool ignored = true;
+        std::string err;
+        CHECK(prefix_image_check_layout(img, lay, 4096, &ignored, err) == n && !ignored);
+        CHECK(prefix_image_check_layout(img, lay, 4096, &ignored, err, false) == n);
+        int64_t same = 0, f16_same_rows = 0;
+        std::vector<uint16_t> f16row(kLatent);
+        std::vector<float> back(kLatent);
+        std::vector<uint8_t> again(rb);
+        for (size_t k = 0; k < mla.size(); ++k) {
+            const PrefixArray* a = img.find("mla/" + std::to_string(mla[k]) + "/latent");
+            std::vector<uint8_t> restored(a->data.begin(), a->data.end());   // import: one H2D of the same bytes
+            same += restored == device[k];
+            for (int64_t r = 0; r < n; ++r) {                                 // the F16 image path: F16 image, re-quantized
+                const uint8_t* row = device[k].data() + size_t(r) * rb;
+                kvq::dequant_row_f16(row, m, f16row.data());
+                for (int j = 0; j < kLatent; ++j) back[j] = kvq::half_to_float(f16row[j]);
+                kvq::quantize_row(back.data(), again.data(), m);
+                f16_same_rows += std::memcmp(row, again.data(), rb) == 0;
+            }
+        }
+        std::printf("native %s: %lld / %zu caches byte-identical after export -> import (n=%lld); F16 path: %lld / %lld rows identical\n",
+                    kvq::name(m), (long long) same, mla.size(), (long long) n, (long long) f16_same_rows,
+                    (long long) (n * int64_t(mla.size())));
+        CHECK(same == int64_t(mla.size()));
+        // a native image of this engine's layout is refused by an engine of the other mode / fp16
+        PrefixLayout other = lay;
+        other.kv_quant = m == kvq::kQ8 ? kvq::kQ4 : kvq::kQ8;
+        other.latent_row_bytes = kvq::row_bytes(other.kv_quant);
+        CHECK(prefix_image_check_layout(img, other, 4096, &ignored, err) < 0);
+        other.kv_quant = kvq::kFp16;
+        other.latent_row_bytes = 1024;
+        CHECK(prefix_image_check_layout(img, other, 4096, &ignored, err) < 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -524,6 +624,7 @@ int main() {
     test_elastic();
     test_cli();
     test_phase3_vector_unpack();
+    test_native_rows();                        // native KV
     if (failures) { std::fprintf(stderr, "strata-glm-kv-quant-test: %d FAILED\n", failures); return 1; }
     std::printf("strata-glm-kv-quant-test: all checks passed\n");
     return 0;

@@ -9,6 +9,9 @@
 //  4. the 2-buffer ping-pong: wait / record order, counts; a broken pipeline (no wait) IS caught by the checker
 //  5. switches: SEIDAN_COLD_OVERLAP / SEIDAN_V100_DOUBLE_STAGE default OFF, prefixes, invalid values throw
 //  6. INFO startup_ms formatting
+//  7. pin_hot against the read (a 0 GiB pin budget: the plan registers nothing, no GPU call): before start_read and
+//     after wait_read it runs; while the readers are writing it throws std::logic_error and registers nothing, and
+//     the read then completes and the arena closes normally; ExpertArena::open() (read, join, then pin) runs
 #include "strata/glm/arena.hpp"
 #include "coldstart.hpp"
 #include "v100_stage.hpp"
@@ -473,6 +476,144 @@ static void test_startup_format() {
     CHECK(coldstart::format_startup_ms(s).find(" warm=0 ") != std::string::npos);
 }
 
+// ---------------------------------------------------------------- pin_hot against the read
+namespace {
+
+// A 0 GiB pin budget for the scope (every prefix of the variable, the first one found wins): pin_hot plans 0 pinned
+// experts in every layer and makes no CUDA call.  The previous values come back at the end.
+struct ZeroPinBudget {
+    static constexpr const char* kNames[3] = {"SEIDAN_PIN_GIB", "SPARSION_PIN_GIB", "STRATA_GLM_PIN_GIB"};
+    std::string old[3];
+    bool had[3] = {false, false, false};
+    ZeroPinBudget() {
+        for (int i = 0; i < 3; ++i) {
+            if (const char* v = std::getenv(kNames[i])) { had[i] = true; old[i] = v; }
+            set_env(kNames[i], "0");
+        }
+    }
+    ~ZeroPinBudget() { for (int i = 0; i < 3; ++i) set_env(kNames[i], had[i] ? old[i].c_str() : nullptr); }
+};
+
+// pin_hot(); "" when it ran, else the logic_error's text ("<other exception>" for any other type).
+std::string pin_outcome(ExpertArena& a) {
+    try { a.pin_hot(); } catch (const std::logic_error& ex) { return std::string("logic_error: ") + ex.what(); }
+    catch (...) { return "<other exception>"; }
+    return "";
+}
+
+bool nothing_pinned(const ExpertArena& a, int n_layers) {
+    bool ok = a.pinned_bytes() == 0;
+    for (int il = 0; il < n_layers; ++il) if (a.has(il)) ok &= a.layer(il).n_pinned == 0;
+    return ok;
+}
+
+bool all_blobs_ok(const ExpertArena& a, const std::vector<ArenaLayerSpec>& spec) {
+    bool all = true;
+    for (int il = 1; il < (int) spec.size(); ++il) for (int e = 0; e < kExperts; ++e) all &= blob_ok(a, spec, il, e);
+    return all;
+}
+
+}  // namespace
+
+static void test_pin_order() {
+    ZeroPinBudget zero;
+    const auto spec = make_spec();
+    const int n_layers = (int) spec.size();
+    {   // (i) reserve -> pin_hot -> start_read -> wait_read: the pin runs, the read is complete and exact
+        Source src(spec);
+        src.release(100);
+        ExpertArena a;
+        std::string err;
+        CHECK(a.reserve_layout(spec, kExperts, err, &kCold));
+        CHECK(pin_outcome(a).empty());
+        CHECK(nothing_pinned(a, n_layers));
+        CHECK(a.start_read(8, src.factory(), err));
+        CHECK(a.wait_read(err));
+        CHECK(all_blobs_ok(a, spec));
+        CHECK(pin_outcome(a).empty());                    // a repeat after the read: permitted after join
+        a.close();
+        CHECK(!a.has(1));
+    }
+    {   // (ii) reserve -> start_read (readers held inside the chunk reader) -> pin_hot: refused with logic_error,
+        // nothing registered; once the readers are let go, wait_read and close end normally
+        Source src(spec);
+        src.release(0);                                   // every MoE layer is held back: the readers block
+        ExpertArena a;
+        std::string err;
+        CHECK(a.reserve_layout(spec, kExperts, err, &kCold));
+        CHECK(a.start_read(4, src.factory(), err));
+        const std::string r1 = pin_outcome(a);
+        CHECK(r1.rfind("logic_error: ", 0) == 0);
+        CHECK(r1.find("async read is in progress") != std::string::npos);
+        CHECK(nothing_pinned(a, n_layers));
+        src.release(2);                                   // part of the read lands: still refused
+        CHECK(a.wait_layer(2));
+        CHECK(pin_outcome(a).rfind("logic_error: ", 0) == 0);
+        CHECK(nothing_pinned(a, n_layers));
+        src.release(100);
+        CHECK(a.wait_read(err));
+        CHECK(all_blobs_ok(a, spec));                     // the refused call changed no byte
+        CHECK(pin_outcome(a).empty());                    // after the join: runs
+        a.close();
+        CHECK(!a.has(1));
+    }
+    {   // (ii') the refusal unwinding a startup: the readers are still blocked, the destructor cancels and joins them
+        Source src(spec);
+        src.release(0);
+        auto a = std::make_unique<ExpertArena>();
+        std::string err;
+        CHECK(a->reserve_layout(spec, kExperts, err));
+        CHECK(a->start_read(4, src.factory(), err));
+        CHECK(pin_outcome(*a).rfind("logic_error: ", 0) == 0);
+        a->cancel("arena: startup failed");
+        src.halt();
+        a.reset();
+    }
+    {   // (iii) reserve -> start_read -> wait_read -> pin_hot: runs
+        Source src(spec);
+        src.release(100);
+        ExpertArena a;
+        std::string err;
+        CHECK(a.reserve_layout(spec, kExperts, err, &kCold));
+        CHECK(a.start_read(8, src.factory(), err));
+        CHECK(a.wait_read(err));
+        CHECK(pin_outcome(a).empty());
+        CHECK(nothing_pinned(a, n_layers));
+        CHECK(all_blobs_ok(a, spec));
+        a.close();
+    }
+    {   // (iii') a failed read: after wait_read (joined, false) pin_hot is not refused either
+        Source src(spec);
+        src.fail_layer = 3;
+        src.release(100);
+        ExpertArena a;
+        std::string err;
+        CHECK(a.reserve_layout(spec, kExperts, err));
+        CHECK(a.start_read(4, src.factory(), err));
+        CHECK(!a.wait_read(err));
+        CHECK(pin_outcome(a).empty());
+        a.close();
+    }
+    {   // (iv) ExpertArena::open() itself (reserve, read, join, then pin): a Model without MoE layers opens no shard,
+        // so the real open() runs host-only, with pin on; twice (open closes first)
+        Model m;
+        m.hparams.expert_count = kExperts;
+        m.hparams.main_block_count = 3;
+        m.layers.resize(3);
+        ExpertArena a;
+        for (int round = 0; round < 2; ++round) {
+            std::string err;
+            bool ok = false, refused = false;
+            try { ok = a.open(m, 4, true, err); } catch (const std::logic_error&) { refused = true; }
+            CHECK(!refused);
+            CHECK(ok);
+            CHECK(a.bytes() == 0 && a.pinned_bytes() == 0);
+        }
+        CHECK(pin_outcome(a).empty());                    // the read of open() is joined
+        a.close();
+    }
+}
+
 int main() {
     test_arena_read();
     test_arena_failure();
@@ -480,6 +621,7 @@ int main() {
     test_ping_pong();
     test_switches();
     test_startup_format();
+    test_pin_order();
     std::printf("coldstart_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

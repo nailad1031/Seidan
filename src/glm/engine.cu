@@ -30,6 +30,9 @@
 #include "strata/glm/fast_prefill_convert.hpp"  // R7.4 Phase 2C: check_kv_in_place_layout
 #include "strata/glm/fast_prefill_plan.hpp"     // R7.4 Phase 2C: env_kv_in_place_enabled
 #include "fast_prefill_dll.hpp"            // ... its loader and the DLL thread (host only)
+#include "strata/glm/fast_stage_owner.hpp"  // prefix DLL v3.3 (opt-in): the staging trio's ownership token
+#include "strata/glm/fast_call_guard.hpp"   // the DLL call's frame and its guard (no drain proof: everything kept)
+#include "strata/glm/fast_weight_table.hpp" // prefix DLL v3.3 (opt-in): the resident weights' table
 
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -108,6 +111,11 @@ struct DevW {
     void* p = nullptr;
     int type = -1;
     int64_t ne0 = 0, ne1 = 1, ne2 = 1;
+    // set by upload (the prefix DLL v3.3 weight table, opt-in): ne3, the allocation's bytes, and for a Q8_0 tensor
+    // expanded to BF16 at load whether every block's scale d was finite before the expansion
+    int64_t ne3 = 1;
+    uint64_t bytes = 0;
+    bool bf16_from_q8 = false, bf16_from_q8_verified = false;
 };
 
 struct Layer {
@@ -926,20 +934,283 @@ struct Engine::Impl {
     int import_kv_in_place_quant = -1;                    // armed ONLY by fast_prefill_run with sent kvq_mode (0/1/2); -1 = disarmed
     fastpf::KvInPlaceQuantPolicy fast_kv_in_place_quant_policy = fastpf::KvInPlaceQuantPolicy::Fp16Only;
     std::string fast_pack;                                // the DLL's pack argument
+    // prefix DLL v3.3 (opt-in, default OFF; SEIDAN_FASTPF_V33 = the feature bits to request, unset = 0 = nothing): the
+    // effective bits, why WEIGHTS is off, the bound weight table and its generation, the IQ ring's slot count.  With
+    // a v3.2 DLL or the request 0 nothing below is used and every call takes the v3.2 entries as before.
+    uint32_t fast_v33_request = 0, fast_v33_flags = 0;
+    std::string fast_v33_weights_off;
+    FastWeightTableHolder fast_weights;
+    uint64_t fast_weight_generation = 0;
+    bool fast_weights_bound = false;
+    int fast_v33_slots = 0;
+    // The staging trio (copier, the stage_buf cells, stage_next): the engine's unless a v3.3 call with IQ_RING holds it
+    // (FastStageLease); quarantined for good after such a call came back without a drain proof.  Made by
+    // fast_v33_setup only when IQ_RING stays on; nullptr (FastPF off, a v3.2 DLL, the default): the engine's, nothing
+    // allocated.  fast_iq_need: the largest expert blob a slot must hold (set with it).
+    std::unique_ptr<FastStageOwner> fast_stage_owner;
+    uint64_t fast_iq_need = 0;
+    // A DLL call came back (or ended) without a drain proof: from then on the engine refuses every call and ~Engine
+    // keeps the whole engine state and the expert arena until the process ends (fast_teardown_keep).
+    bool fast_quarantined = false;
+    // The records one DLL call gets by pointer (fast_call_guard.hpp): here, not on the calling stack, so a call without
+    // a drain proof leaves them alive with the rest of the state.  Empty (no allocation) until the first call.
+    FastCallFrame fast_call;
+    /// The staging trio is the engine's (the first check of every engine-side staging section).
+    bool stage_ring_owned() noexcept { return fast_stage_ring_owned(fast_stage_owner.get()); }
+    /// No drain proof (noexcept): the engine refuses further use and keeps everything at teardown.
+    void fast_quarantine_mark() noexcept {
+        fast_quarantined = true;
+        needs_reset = true;
+        try {
+            if (broken.empty())
+                broken = "fast prefill: the DLL returned without a drain proof; the lent span stays out of the expert "
+                         "cache (restart the engine)";
+        } catch (...) {}                                  // fast_quarantined alone keeps unusable() refusing
+    }
     /// Safety interlock: kv_in_place is active when DLL supports v3/img_v2 + NextN loaded (12 MLA layers)
     /// + opt-in env SEIDAN_FASTPF_KV_IN_PLACE=1 + kv_in_place sink factory provided.
     /// fp16 (kvq_mode == 0) depends solely on has_kv_in_place() (caps never gates fp16);
     /// q8/q4 require matching DLL caps bit AND open-time SEIDAN_FASTPF_KV_IN_PLACE_QUANT permission.
     bool fast_kv_in_place_active() const noexcept {
         const FastPrefillOptions& fo = opt.fast_prefill;
-        if (!(fast_on && fo.api == 2 && fo.faces == 1 && fo.workspaces == 1 &&
-              fast_api.has_kv_in_place() && has_mtp &&
-              fastpf::env_kv_in_place_enabled() && static_cast<bool>(fo.make_sink_kv_in_place))) {
-            return false;
+        FastKvInPlaceGate g;                              // the rule itself: fast_kv_in_place_active_eval (host tested)
+        g.fast_on = fast_on;
+        g.api = fo.api;
+        g.faces = fo.faces;
+        g.workspaces = fo.workspaces;
+        g.dll_kv_in_place = fast_api.has_kv_in_place();
+        g.has_mtp = has_mtp;
+        g.has_sink = static_cast<bool>(fo.make_sink_kv_in_place);
+        g.kvq_mode = kvq_mode;
+        if (!(g.fast_on && g.api == 2 && g.faces == 1 && g.workspaces == 1 && g.dll_kv_in_place && g.has_mtp && g.has_sink))
+            return false;                                 // the environment is read only past the cheap conditions
+        g.env_enabled = fastpf::env_kv_in_place_enabled();
+        g.dll_supports_quant = fast_api.supports_kv_in_place_quant(kvq_mode);
+        g.policy_allows_quant = fastpf::kv_in_place_quant_policy_allows(fast_kv_in_place_quant_policy, kvq_mode);
+        return fast_kv_in_place_active_eval(g);
+    }
+    /// prefix DLL v3.3 (opt-in): the weight table from the tensors this engine already holds (trunk layers, NextN,
+    /// output, output_norm, the host token embedding).  false + why: WEIGHTS stays off.
+    bool fast_weight_sources(std::vector<FastWeightSource>& srcs, std::string& why) const {
+        srcs.clear();
+        auto add = [&](const std::string& name, const DevW& w) -> bool {
+            if (!w.p || !w.bytes) { why = "weights_missing"; return false; }
+            FastWeightSource s;
+            s.name = name;
+            s.ggml_type = w.bf16_from_q8 ? kFastGgmlQ8_0 : uint32_t(w.type);
+            s.storage = w.bf16_from_q8 ? kFastWeightStorageBf16FromQ8 : kFastWeightStorageDevice;
+            s.ne[0] = uint64_t(w.ne0); s.ne[1] = uint64_t(w.ne1); s.ne[2] = uint64_t(w.ne2); s.ne[3] = uint64_t(w.ne3);
+            s.bytes = w.bytes;
+            s.alloc_bytes = w.bytes;
+            s.data = w.p;
+            s.bf16_from_q8_verified = w.bf16_from_q8_verified;
+            srcs.push_back(std::move(s));
+            return true;
+        };
+        for (size_t il = 0; il < L.size(); ++il)
+            for (const auto& ent : L[il].t) if (!add("blk." + std::to_string(il) + "." + ent.first, ent.second)) return false;
+        if (!has_mtp || mtp_layer < 0) { why = "mtp_off"; return false; }
+        for (const auto& ent : mtp.t) if (!add("blk." + std::to_string(mtp_layer) + "." + ent.first, ent.second)) return false;
+        if (!add("output.weight", output) || !add("output_norm.weight", output_norm)) return false;
+        FastWeightSource e;
+        e.name = "token_embd.weight";
+        e.ggml_type = uint32_t(embd_type);
+        e.storage = kFastWeightStorageHostEmbed;
+        e.ne[0] = uint64_t(kEmbd);
+        e.ne[1] = uint64_t(kVocab);
+        e.bytes = uint64_t(embd_host.size());
+        e.alloc_bytes = uint64_t(embd_host.size());
+        e.data = embd_host.data();
+        srcs.push_back(std::move(e));
+        return true;
+    }
+    /// The raw SHA-256 of a pack's three metadata files (the DLL checks the pack it is bound to against them).  The
+    /// read buffer exists before a file is opened and the file closes on every exit (an exception included).
+    static bool fast_pack_digests(const std::filesystem::path& dir, FastPackDigests& digests,
+                                  std::string& why) {
+        const char* files[3] = {"glm_model.json", "glm_tensors.tsv", "glm_experts.tsv"};
+        std::vector<uint8_t> buf(size_t(1) << 16);
+        struct Close { void operator()(std::FILE* f) const noexcept { if (f) std::fclose(f); } };
+        for (int k = 0; k < 3; ++k) {
+            const std::string path = (dir / files[k]).string();
+            const std::unique_ptr<std::FILE, Close> f(prefix_detail::open_file(path, "rb"));
+            if (!f) { why = "pack_metadata"; return false; }
+            PrefixSha256 h;
+            for (;;) {
+                const size_t n = std::fread(buf.data(), 1, buf.size(), f.get());
+                if (n) h.update(buf.data(), n);
+                if (n < buf.size()) break;
+            }
+            const bool bad = std::ferror(f.get()) != 0;
+            const std::string hex = h.hex();
+            if (bad || hex.size() != 64) { why = "pack_metadata"; return false; }
+            for (int i = 0; i < 32; ++i) digests[size_t(k)][size_t(i)] = uint8_t(std::stoi(hex.substr(size_t(2 * i), 2), nullptr, 16));
         }
-        if (kvq_mode == kvq::kFp16) return true;
-        return fast_api.supports_kv_in_place_quant(kvq_mode) &&
-               fastpf::kv_in_place_quant_policy_allows(fast_kv_in_place_quant_policy, kvq_mode);
+        return true;
+    }
+    /// WEIGHTS: the lent tensors' provenance (fast_weight_provenance_check), three sides that must agree - the model as
+    /// loaded (Model::metadata_sha256 of the bytes its load parsed, and its rows), the planner that writes every
+    /// program's T rows (EngineOptions::fast_prefill.planner: the digests and rows of its open; a planner that shows
+    /// none keeps WEIGHTS off) and the pack the DLL is bound to as it is now (fast_pack: its metadata hashed now, its
+    /// manifest read again).  Shard paths are compared normalized.  digests: the agreed ones (what the table carries).
+    /// false + why: planner_unproven, pack_metadata, planner_mismatch, pack_mismatch, tensor_mismatch, shard_mismatch,
+    /// offset_mismatch (bind is then never called).
+    bool fast_weight_origins(const std::vector<FastWeightSource>& srcs, FastPackDigests& digests, std::string& why) const {
+        const FastPrefillPlanner* const planner = opt.fast_prefill.planner.get();
+        const std::filesystem::path pack_dir(fast_pack);
+        FastPackDigests pack_d{}, loaded_d{}, planner_d{};
+        if (!fast_pack_digests(pack_dir, pack_d, why)) return false;
+        const bool have_loaded = fast_pack_digests_from_hex(model->metadata_sha256[0], model->metadata_sha256[1],
+                                                            model->metadata_sha256[2], loaded_d);
+        const bool have_planner = planner && planner->table_digests(planner_d);
+        const FastPackDigests* const loaded_p = have_loaded ? &loaded_d : nullptr;
+        const FastPackDigests* const planner_p = have_planner ? &planner_d : nullptr;
+        auto none = [](const std::string&) { return FastTensorOrigin{}; };
+        const std::vector<FastWeightSource> no_rows;
+        if (!fast_weight_provenance_check(no_rows, loaded_p, none, planner_p, none, pack_d, none, why)) return false;
+        Model pack;                                       // the bound pack's manifest as it is now (the DLL reads it)
+        std::string perr;
+        if (!pack.open(pack_dir, perr)) { why = "pack_mismatch"; return false; }
+        if (pack.metadata_sha256 != model->metadata_sha256) { why = "pack_mismatch"; return false; }
+        auto canon = [](const std::filesystem::path& p) {
+            std::error_code e;
+            const std::filesystem::path c = std::filesystem::weakly_canonical(p, e);
+            const auto u = (e ? p.lexically_normal() : c).generic_u8string();   // std::u8string in C++20
+            return std::string(u.begin(), u.end());
+        };
+        auto shard_paths = [&](const Model& m) {
+            std::vector<std::string> out;
+            for (const ShardInfo& s : m.shards) out.push_back(canon(s.path));
+            return out;
+        };
+        const std::vector<std::string> loaded_paths = shard_paths(*model), pack_paths = shard_paths(pack);
+        auto origin = [](const Model& m, const std::vector<std::string>& paths, const std::string& name) {
+            FastTensorOrigin o;
+            const TensorRef* t = m.tensor(name);
+            if (!t || t->shard < 0 || size_t(t->shard) >= m.shards.size()) return o;
+            o.found = true;
+            o.ggml_type = uint32_t(t->type);
+            for (int d = 0; d < 4; ++d) o.ne[d] = uint64_t(t->ne[d]);
+            o.shard = t->shard;
+            o.shard_name = m.shards[size_t(t->shard)].name;
+            o.shard_path = paths[size_t(t->shard)];
+            o.offset = t->offset;
+            o.bytes = t->bytes;
+            return o;
+        };
+        auto planner_row = [&](const std::string& name) {
+            FastTensorOrigin o = planner->table_row(name);
+            if (o.found) o.shard_path = canon(std::filesystem::u8path(o.shard_path));
+            return o;
+        };
+        if (!fast_weight_provenance_check(
+                srcs, loaded_p, [&](const std::string& n) { return origin(*model, loaded_paths, n); }, planner_p,
+                planner_row, pack_d, [&](const std::string& n) { return origin(pack, pack_paths, n); }, why))
+            return false;
+        digests = planner_d;
+        return true;
+    }
+    /// After the open sequence (fast_on): reads SEIDAN_FASTPF_V33, keeps the requested bits the DLL can serve, binds
+    /// the weights when WEIGHTS stays (on the DLL thread), and prints one line when the DLL has v3.3 or the request is
+    /// not 0.  Never fails the open: a feature that cannot be used is dropped with its reason.
+    void fast_v33_setup() {
+        fast_v33_request = fast_v33_flags = 0;
+        fast_v33_weights_off.clear();
+        fast_v33_slots = 0;
+        const char* raw = std::getenv("SEIDAN_FASTPF_V33");
+        const int req = parse_fast_v33_request(raw);
+        if (req < 0) {
+            std::fprintf(stderr, "WARN fast_prefill: invalid SEIDAN_FASTPF_V33 (expected 0..7); no v3.3 feature requested\n");
+        }
+        fast_v33_request = req > 0 ? uint32_t(req) : 0u;
+        if (!fast_api.has_v33() && fast_v33_request == 0) return;   // a v3.2 DLL and no request: nothing, not a line
+        uint32_t flags = fast_v33_request & fast_api.v33_usable();
+        const FastPrefillOptions& fo = opt.fast_prefill;
+        if (fo.api != 2 || fo.faces != 1 || fo.workspaces != 1) flags = 0;   // the v3.3 entry is the api 2 single face
+        fast_v33_weights_off = fast_weights_unavailable_reason(fast_api.has_v33(), fast_api.v33_features,
+                                                               fast_api.bind_weights_v33 != nullptr, has_mtp,
+                                                               fast_v33_request);
+        if (!(flags & kFastFeatWeights) && fast_v33_weights_off.empty()) fast_v33_weights_off = "not_usable";
+        if (flags & kFastFeatWeights) {
+            std::string why;
+            try {
+                std::vector<FastWeightSource> src;
+                // the provenance first (the model as loaded, the planner's table, the bound pack now), the table over
+                // the agreed digests, and only then the DLL's bind
+                const bool ok = fast_weights_bind_proven(
+                    [&](FastPackDigests& dig, std::string& w) {
+                        return fast_weight_sources(src, w) && fast_weight_origins(src, dig, w);
+                    },
+                    [&](const FastPackDigests& dig, std::string& w) {
+                        return fast_weight_table_build(src, uint32_t(fast_dev), ++fast_weight_generation, dig, fast_weights, w);
+                    },
+                    [&](std::string& w) {
+                        int rc = -1;
+                        std::string dll_err;
+                        const FastBindWeightsV33Fn bind = fast_api.bind_weights_v33;
+                        const FastPiErrorFn pi_error = fast_api.pi_error;
+                        void* const h = fast_handle;
+                        const char* const pack = fast_pack.c_str();
+                        const FastWeightTable33* const t = &fast_weights.table;
+                        const int d = fast_dev;
+                        fast_worker->call([&] {
+                            if (cudaSetDevice(d) != cudaSuccess) { (void) cudaGetLastError(); dll_err = "cudaSetDevice"; return; }
+                            rc = bind(h, pack, t);
+                            if (rc != 0) { const char* m = pi_error(); dll_err = m ? m : ""; }
+                        });
+                        if (rc == 0) return true;
+                        w = "bind_failed";
+                        std::fprintf(stderr, "WARN fast_prefill: p2_prefix_bind_weights_v33 rc %d: %s\n", rc, dll_err.c_str());
+                        return false;
+                    },
+                    why);
+                if (ok) {
+                    fast_weights_bound = true;
+                    fast_v33_weights_off.clear();
+                } else {
+                    flags &= ~kFastFeatWeights;
+                    fast_v33_weights_off = why.empty() ? std::string("weights_refused") : why;
+                    if (!fast_weights_bound) fast_weights.clear();
+                }
+            } catch (...) {
+                flags &= ~kFastFeatWeights;
+                fast_v33_weights_off = "weights_threw";
+                if (!fast_weights_bound) fast_weights.clear();
+            }
+        }
+        if (flags & kFastFeatIqRing) {
+            const int nslots = parse_fast_v33_slots(std::getenv("SEIDAN_FASTPF_V33_SLOTS"));
+            if (nslots < 0)
+                std::fprintf(stderr, "WARN fast_prefill: invalid SEIDAN_FASTPF_V33_SLOTS (expected 1..4); IQ_RING off\n");
+            uint64_t need = 0;
+            for (size_t il = 0; il < L.size(); ++il)
+                if (L[il].moe) need = std::max<uint64_t>(need, opt.arena->layer(int(il)).blob);
+            if (!copier || !fast_staging || nslots < 0 || need == 0) {
+                flags &= ~kFastFeatIqRing;
+            } else {
+                // the token exists only with IQ_RING on (everywhere else the trio is the engine's without a check)
+                if (!fast_stage_owner) fast_stage_owner.reset(new (std::nothrow) FastStageOwner);
+                if (!fast_stage_owner) {
+                    flags &= ~kFastFeatIqRing;
+                    std::fprintf(stderr, "WARN fast_prefill: no memory for the staging token; IQ_RING off\n");
+                } else {
+                    fast_v33_slots = nslots;
+                    fast_iq_need = need;
+                }
+            }
+        }
+        fast_v33_flags = flags;
+        char line[kFastOpenV33LineCap];
+        std::fprintf(stderr, "%s\n", fast_open_v33_line(fast_api, fast_v33_request, fast_v33_flags,
+                                                       fast_v33_weights_off.c_str(),
+                                                       (flags & kFastFeatIqRing) ? fast_v33_slots : 0, line, sizeof line));
+    }
+    /// The engine side of every copier->copy (each staging section checked stage_ring_owned first; this is the last
+    /// line): false (a violation, nothing copied) while a v3.3 call holds or a quarantine keeps the staging trio.
+    bool stage_copy(void* dst, const void* src, size_t n) {
+        if (!stage_ring_owned()) return false;
+        copier->copy(dst, src, n);
+        return true;
     }
     /// The guard on the DLL thread (pi::error is thread_local there): v1 lease_guard_v1(permit, "", "", now + deadline)
     /// (empty owner / token: the DLL does not check the GPU lock), v2 lease_guard_v2(owner, now + deadline).  Before
@@ -1121,21 +1392,10 @@ struct Engine::Impl {
                 const FastPrefillOptions& fo = p.opt.fast_prefill;
                 size_t pinned = 0, pageable = 0;
                 for (const LeaseExpert& x : p.fast_view) if (x.host) ++(x.mapped ? pinned : pageable);
-                char cap_keys[64] = "";                   // Opus 5.5 P2-2: keep old-DLL INFO line unchanged
-                if (p.fast_api.has_chunk_iq() || p.fast_api.has_kv_in_place())
-                    std::snprintf(cap_keys, sizeof cap_keys, " chunk_iq=%s kv_in_place=%s",
-                                  fast_dll_chunk_iq_export(p.fast_api), fast_dll_kv_in_place_export(p.fast_api));
-                char tail_keys[64] = "";
-                size_t tail_len = 0;
-                if (p.fast_api.has_kv_in_place_caps_export && p.fast_api.has_kv_in_place()) {
-                    const int n = std::snprintf(tail_keys + tail_len, sizeof tail_keys - tail_len,
-                                                " kv_in_place_caps=0x%x", p.fast_api.kv_in_place_caps);
-                    if (n > 0 && size_t(n) < sizeof tail_keys - tail_len) tail_len += size_t(n);
-                }
-                if (p.fast_kv_in_place_active() && p.kvq_mode != 0) {
-                    (void) std::snprintf(tail_keys + tail_len, sizeof tail_keys - tail_len,
-                                         " kv_in_place_quant=%d", p.kvq_mode);
-                }
+                // an old DLL's line stays as it was: both key groups are empty without the capabilities
+                char cap_keys[kFastOpenKeysCap], tail_keys[kFastOpenKeysCap];
+                (void) fast_open_cap_keys(p.fast_api, cap_keys, sizeof cap_keys);
+                (void) fast_open_tail_keys(p.fast_api, p.fast_kv_in_place_active(), p.kvq_mode, tail_keys, sizeof tail_keys);
                 std::fprintf(stderr, "INFO fast_prefill_open api=%d v2_exports=%s device=%d free_before=%llu "
                              "free_after_open=%llu module_bytes=%lld pi_open_ms=%.1f usable0=%llu staging_bytes=%llu "
                              "view_pinned=%zu view_pageable=%zu physical_reserve=%llu faces=%d workspaces=%d dll_thread=1%s "
@@ -1155,6 +1415,9 @@ struct Engine::Impl {
                 p.fast_close();
                 p.fast_api = FastPrefillApi{};
                 p.fast_kv_in_place_quant_policy = fastpf::KvInPlaceQuantPolicy::Fp16Only;
+                p.fast_v33_request = p.fast_v33_flags = 0;
+                p.fast_v33_weights_off.clear();
+                p.fast_v33_slots = 0;
                 p.fast_dev = -1;
                 p.fast_usable0 = 0;
                 p.fast_staging_bytes = 0;
@@ -1195,6 +1458,9 @@ struct Engine::Impl {
             if (fail.code.empty()) { fail.code = "threw"; fail.class_name = fast_open_class(fail); }
             ok = false;
         }
+        if (ok && fast_on) {                              // prefix DLL v3.3 (opt-in): never fails the open
+            try { fast_v33_setup(); } catch (...) { fast_v33_flags = 0; }
+        }
         fast_status.on = fast_on;
         if (!fail.code.empty()) {
             fast_status.fail_class = fail.class_name;
@@ -1207,9 +1473,15 @@ struct Engine::Impl {
         if (!ok && opt.fast_prefill.optional) std::fprintf(stderr, "%s\n", fast_open_failed_line(fail).c_str());
         return ok;
     }
+    /// A DLL call ended without a drain proof (fast_return's quarantine, the call guard's, or the staging trio's alone).
+    bool fast_no_proof() const noexcept {
+        return fast_quarantined || (fast_stage_owner && fast_stage_owner->quarantined());
+    }
     /// Teardown (Engine::~Engine): pi_close on the DLL thread, the thread joined, the staging cell freed.  The module
-    /// stays loaded (fast_dll_system_loader).  OFF: nothing to do.
+    /// stays loaded (fast_dll_system_loader).  OFF: nothing to do.  After a call without a drain proof: nothing at all
+    /// (no pi_close, the DLL thread not joined, nothing freed or cleared) - ~Engine then keeps the whole engine state.
     void fast_close() noexcept {
+        if (fast_no_proof()) return;
         if (fast_worker) {
             if (fast_handle && fast_api.pi_close) {
                 void* const h = fast_handle;
@@ -1224,10 +1496,24 @@ struct Engine::Impl {
         fast_img_pool.clear();                            // W239 Part 3: the kept image buffers (empty when OFF)
         fast_on = false;
     }
+    /// ~Engine after a call without a drain proof (noexcept, no allocation): the WARN line, the diagnostic files closed
+    /// (host only), and the expert arena told to keep its memory; the caller then releases the engine state whole.
+    void fast_abandon_teardown() noexcept {
+        const FastTeardownKeep k =
+            fast_teardown_keep(fast_quarantined, fast_weights_bound, fast_stage_owner && fast_stage_owner->quarantined());
+        std::fprintf(stderr, "WARN fast_prefill: no drain proof; the engine synchronizes and frees nothing, everything is "
+                     "kept until the process ends (expert arena, device memory, pinned cells, weights=%d, stage_trio=%d, "
+                     "DLL context)\n", int(k.weights), int(k.stage_trio));
+        if (opt.arena) opt.arena->abandon_for_quarantine();
+        for (std::FILE** f : {&route_dump, &dr_file, &state_hash, &state_logits})
+            if (*f) { std::fclose(*f); *f = nullptr; }
+    }
     /// fast_lend_sequence on this engine (W133 sec.3.3, the ring_borrow pattern).  Lent: b is the span [keep, usable0) of
     /// segment 0, its experts evicted; Refused: the cache is as it was (el_update may have taken segments back, as any
     /// prompt does); Failed: a drain failed.
-    FastLendStep fast_lend(int n, uint64_t need, uint64_t free_bytes, PrefixBorrow& b, std::string& why) {
+    /// lease (an IQ_RING call, else nullptr): the staging token, taken after the drain and before the cut.
+    FastLendStep fast_lend(int n, uint64_t need, uint64_t free_bytes, PrefixBorrow& b, std::string& why,
+                           FastStageLease* lease = nullptr) {
         FastLendInputs in;
         in.byte_cache = bytes_on && ea.segment_count() >= 1 && !seg_base.empty() && seg_base[0] != nullptr;
         in.ring_lent = ring_lend && ring != nullptr;
@@ -1240,6 +1526,7 @@ struct Engine::Impl {
         struct Ops {
             Impl& p;
             int n;
+            FastStageLease* lease;
             bool el_update0(std::string& w) { return p.el_update(n, 0, w); }
             bool drain(std::string& w) {
                 if (p.el_drain()) return true;
@@ -1247,13 +1534,15 @@ struct Engine::Impl {
                 return false;
             }
             void pf_clear() { p.pf_clear(); }
-            bool cut(uint64_t keep, std::string& w) {
-                const auto r = p.ea.set_segment_usable(0, keep);
-                if (!r) { w = std::string("cut_") + ExpertAllocator::status_name(r.status); return false; }
-                p.byte_admit(r);
-                return true;
+            bool cut(uint64_t keep, std::string& w) {   // the token (IQ_RING) first: stager and streams drained above
+                return fast_cut_with_token(lease, [this](uint64_t k, std::string& why) {
+                    const auto r = p.ea.set_segment_usable(0, k);
+                    if (!r) { why = std::string("cut_") + ExpertAllocator::status_name(r.status); return false; }
+                    p.byte_admit(r);
+                    return true;
+                }, keep, w);
             }
-        } ops{*this, n};
+        } ops{*this, n, lease};
         uint64_t keep = 0;
         const FastLendStep step = fast_lend_sequence(ops, in, keep, why);
         if (step != FastLendStep::Lent) return step;
@@ -1280,10 +1569,7 @@ struct Engine::Impl {
             Impl& p;
             void quarantine(std::string& w) {
                 w = "no_drain_proof";
-                if (p.broken.empty())
-                    p.broken = "fast prefill: the DLL returned without a drain proof; the lent span stays out of the expert "
-                               "cache (restart the engine)";
-                p.needs_reset = true;
+                p.fast_quarantine_mark();                 // ~Engine keeps what the DLL may still reference
             }
             bool restore(uint64_t usable, std::string& w) {
                 const auto r = p.ea.set_segment_usable(0, usable);
@@ -1436,6 +1722,7 @@ struct Engine::Impl {
     float* hid = nullptr;
     // MTP (NextN, layer 45): its block, all 288 routed experts in VRAM, its own MLA cache at positions mpos..
     bool has_mtp = false;
+    int mtp_layer = -1;                                   // the NextN block's GGUF layer index (open_mtp)
     Layer mtp;
     uint8_t* mtp_exp = nullptr;
     MtpExperts mtpE{};
@@ -2082,8 +2369,12 @@ struct Engine::Impl {
             // exact in f32 (11-bit d times 8-bit q); then f32 -> BF16 round to nearest even.  BF16 files skip this.
             const uint64_t n = (uint64_t) r.ne[0] * r.ne[1] * r.ne[2] * r.ne[3];
             if (n % 32 || r.bytes != n / 32 * 34) { err = "glm engine: bad Q8_0 control tensor " + r.name; return false; }
+            // the original bytes are gone after the expansion: their scales' finiteness, found by the expansion's own
+            // pass, is recorded here (a NaN / Inf d is the only case where another Q8_0 -> BF16 could round
+            // differently); the load itself goes on
             std::vector<uint8_t> b(n * 2);
-            strata::glm::q8_0_to_bf16(h.data(), n, reinterpret_cast<uint16_t*>(b.data()));
+            w.bf16_from_q8 = true;
+            w.bf16_from_q8_verified = strata::glm::q8_0_to_bf16(h.data(), n, reinterpret_cast<uint16_t*>(b.data()));
             h.swap(b);
             type = kTypeBF16;
             ++q8_bf16_tensors;
@@ -2093,7 +2384,8 @@ struct Engine::Impl {
         allocs.push_back(w.p);
         ECK(cudaMemcpy(w.p, h.data(), h.size(), cudaMemcpyHostToDevice));
         w.type = type;
-        w.ne0 = r.ne[0]; w.ne1 = r.ne[1]; w.ne2 = r.ne[2];
+        w.ne0 = r.ne[0]; w.ne1 = r.ne[1]; w.ne2 = r.ne[2]; w.ne3 = r.ne[3];
+        w.bytes = uint64_t(h.size());
         return true;
     }
 
@@ -3740,11 +4032,18 @@ struct Engine::Impl {
                     if (opt.arena->pinned(il, e) || !copier) {
                         TRANSFER_BCK(*this, cudaMemcpyAsync(dst, opt.arena->blob(il, e), al.blob, cudaMemcpyHostToDevice, xs), strata_w_.issue(telemetry::lane::xs, STRATA_TRANSFER_OK));
                     } else {                      // outside the pinned arena: via a pinned staging buffer, not pageable
+                        if (!stage_ring_owned()) {    // before the cursor, the slot's event and the copy
+                            err = "glm engine: the staging ring is not the engine's (fast prefill holds it)";
+                            return false;
+                        }
                         const int k = stage_next;
                         stage_next = (stage_next + 1) % stage_bufs;
                         if (stage_used[k]) TRANSFER_BCK(*this, cudaEventSynchronize(stage_ev[k]), strata_w_.event_sync(telemetry::fence_id::stage0 + uint32_t(k), STRATA_TRANSFER_OK));   // dst is already registered
                         {telemetry::HostStageGuard strata_host_(diag);
-                            copier->copy(stage_buf[k], opt.arena->blob(il, e), al.blob);}
+                            if (!stage_copy(stage_buf[k], opt.arena->blob(il, e), al.blob)) {
+                                err = "glm engine: the staging ring is not the engine's (fast prefill holds it)";
+                                return false;
+                            }}
                         TRANSFER_BCK(*this, cudaMemcpyAsync(dst, stage_buf[k], al.blob, cudaMemcpyHostToDevice, xs), strata_w_.issue(telemetry::lane::xs, STRATA_TRANSFER_OK));
                         TRANSFER_BCK(*this, cudaEventRecord(stage_ev[k], xs), strata_w_.record(telemetry::lane::xs, telemetry::fence_id::stage0 + uint32_t(k), STRATA_TRANSFER_OK));
                         stage_used[k] = true;
@@ -4242,6 +4541,10 @@ struct Engine::Impl {
             // phase 3 (W238 S2): the pageable misses through the staging ring on ss (moe_block's ring protocol); the
             // stager has no job without a sweep, drained here so that this holds by code
             if (!demand_staged.empty()) {
+                if (!stage_ring_owned()) {        // before the ss wait, the cursor, the slots' events and the copies
+                    err = "glm engine: the staging ring is not the engine's (fast prefill holds it)";
+                    return demand_fail();
+                }
                 stager_drain();
                 if (!demand_ck(cudaStreamWaitEvent(ss, demand_go, 0), "cudaStreamWaitEvent(ss, demand_go)")) return demand_fail();
                 const ArenaLayer& al = opt.arena->layer(il);
@@ -4249,7 +4552,10 @@ struct Engine::Impl {
                     const int k = stage_next;
                     stage_next = (stage_next + 1) % stage_bufs;
                     if (stage_used[k]) BCK(cudaEventSynchronize(stage_ev[k]));   // st.dst is already registered
-                    copier->copy(stage_buf[k], opt.arena->blob(il, st.e), al.blob);
+                    if (!stage_copy(stage_buf[k], opt.arena->blob(il, st.e), al.blob)) {
+                        err = "glm engine: the staging ring is not the engine's (fast prefill holds it)";
+                        return demand_fail();
+                    }
                     BCK(cudaMemcpyAsync(st.dst, stage_buf[k], al.blob, cudaMemcpyHostToDevice, ss));
                     BCK(cudaEventRecord(stage_ev[k], ss));
                     stage_used[k] = true;
@@ -4913,6 +5219,7 @@ struct Engine::Impl {
     /// Loads the NextN block (layer 45): its non-routed tensors, all 288 routed experts into one VRAM buffer
     /// ([gate | up | down] per expert), its MLA cache and the MTP scratch.
     bool open_mtp(int il, std::string& err) {
+        mtp_layer = il;
         for (const TensorRef& r : model->tensors()) {
             if (r.name.rfind("blk." + std::to_string(il) + ".", 0) != 0) continue;
             const std::string suffix = r.name.substr(r.name.find('.', 4) + 1);
@@ -5263,13 +5570,16 @@ struct Engine::Impl {
                 stage_q.pop_front();
                 stage_busy = true;
             }
-            bool ok = cudaStreamWaitEvent(ss, b->go, 0) == cudaSuccess;
+            // the owner first, right after the job left the queue: a ring that is not the engine's is not touched at
+            // all (no ss wait, no cursor, no event, no copy) and the job fails through its usual end (staged_state 3)
+            const bool ring_owned = stage_ring_owned();
+            bool ok = ring_owned && cudaStreamWaitEvent(ss, b->go, 0) == cudaSuccess;
             const ArenaLayer& al = opt.arena->layer(b->layer);
             StageTrace* const tr = stage_trace.get();     // D0 (nullptr: off); copy numbers i from 1 in job order
             if (tr) tr->put(1, StageTrace::job_b, b->layer, (int) b->staged.size());
             const bool poll = stage_poll;                 // D2 (set only while the stager is idle: set_knob drains)
             int i = 0;
-            for (const auto& st : b->staged) {            // each expert through the ring of stage_bufs buffers
+            if (ring_owned) for (const auto& st : b->staged) {   // each expert through the ring of stage_bufs buffers
                 const int k = stage_next;
                 stage_next = (stage_next + 1) % stage_bufs;
                 ++i;
@@ -5284,8 +5594,9 @@ struct Engine::Impl {
                 if (!ok) break;
                 nvtxRangePushA("stage: cpu copy");
                 if (tr) tr->put(1, StageTrace::cpy_b, b->layer, i, k);
-                copier->copy(stage_buf[k], opt.arena->blob(b->layer, st.e), al.blob);
+                const bool owned = stage_copy(stage_buf[k], opt.arena->blob(b->layer, st.e), al.blob);
                 nvtxRangePop();
+                if (!owned) { ok = false; break; }        // the job fails as a failed copy would
                 if (tr) tr->put(1, StageTrace::iss_b, b->layer, i, k);
                 ok = cudaMemcpyAsync(st.dst, stage_buf[k], al.blob, cudaMemcpyHostToDevice, ss) == cudaSuccess &&
                      cudaEventRecord(stage_ev[k], ss) == cudaSuccess;
@@ -5785,6 +6096,9 @@ struct Engine::Impl {
     bool prompt_stage(PromptOverlap& o, std::string& err, const std::atomic<bool>* stop) {
         PromptLease& incoming=o.incoming;
         if(incoming.layer<0 || incoming.recorded)return true;
+        if(!stage_ring_owned()) {                         // before the cursor, the events, the copies and ss
+            err="glm engine: the staging ring is not the engine's (fast prefill holds it)";return false;
+        }
         PromptTrace trace(opt.prompt_trace,"GLM.prompt.overlap.staging");
         const ArenaLayer& al=opt.arena->layer(incoming.layer);
         for(auto [sl,e]:incoming.staged) {
@@ -5792,7 +6106,9 @@ struct Engine::Impl {
             const int k=stage_next;stage_next=(stage_next+1)%stage_bufs;
             if(stage_used[k])ECK(cudaEventSynchronize(stage_ev[k]));
             if(stop && stop->load()) {err="prompt canceled";return false;}
-            copier->copy(stage_buf[k],opt.arena->blob(incoming.layer,e),al.blob);
+            if(!stage_copy(stage_buf[k],opt.arena->blob(incoming.layer,e),al.blob)) {
+                err="glm engine: the staging ring is not the engine's (fast prefill holds it)";return false;
+            }
             if(stop && stop->load()) {err="prompt canceled";return false;}
             ECK(cudaMemcpyAsync(slot_ptr(sl),stage_buf[k],al.blob,cudaMemcpyHostToDevice,ss));
             ECK(cudaEventRecord(stage_ev[k],ss));stage_used[k]=true;
@@ -5861,6 +6177,11 @@ struct Engine::Impl {
 
             return true;
 
+        }
+
+        if (fast_quarantined) {                           // broken's text could not be set (fast_quarantine_mark)
+            err = "glm engine: unusable after an earlier engine failure (fast prefill: no drain proof)";
+            return true;
         }
 
         return false;
@@ -6035,6 +6356,15 @@ int v100_fit_experts(const Model& model, const std::vector<std::pair<int, int>>&
 Engine::Engine() : p_(new Impl) {}
 Engine::~Engine() {
     if (!p_) return;
+    // a fast prefill call without a drain proof: its DLL workers or streams may still use anything the engine gave it
+    // (device memory, the arena's blobs, pinned cells, the CopyPool, weights, the call frame, the pi context).  Nothing
+    // is synchronized, joined or freed: the whole engine state is released (no allocation) and the arena keeps its
+    // memory, until the process ends.  Default / proven calls: the teardown below, as before.
+    if (p_->fast_no_proof()) {
+        p_->fast_abandon_teardown();
+        (void) p_.release();
+        return;
+    }
     clear_prompt_end();
     p_->prompt_end.reset(); // drain pending snapshot DMA while its stream is still alive
     if (p_->stager.joinable()) {
@@ -6126,6 +6456,7 @@ int64_t Engine::position() const { return p_->pos; }
 
 static bool set_knob_body(Engine::Impl& P, const std::string& name, int v);
 bool Engine::set_knob(const std::string& name, int v) {
+    if (fast_entry_refused(p_.get())) return false;        // no drain proof: before any side effect
     clear_prompt_end();
     p_->clear_mtp_graphs();                               // W8-GPUSAMP: draft graphs are recaptured
     try {
@@ -6265,8 +6596,10 @@ static bool set_knob_body(Engine::Impl& P, const std::string& name, int v) {
         P.dsa_partial_v2_min_t = P.dsa_partial_v2_min_t_default;
         if (P.hit_first != P.hit_first_default) P.clear_decode_graphs();   // GLM53FLASH-125
         P.hit_first = P.hit_first_default;
-        P.stage_bufs = P.knob_default_bufs;
-        if(P.stage_priority<2)P.stage_priority=0;
+        if (!(P.fast_stage_owner && P.fast_stage_owner->knob_locked())) {   // lent / quarantined cells: ring kept
+            P.stage_bufs = P.knob_default_bufs;
+            if(P.stage_priority<2)P.stage_priority=0;
+        }
         P.opt.mtp_min_p = P.knob_default_min_p;
         P.opt.mtp_min_p2 = P.knob_default_min_p2;
         P.depth2_on = P.opt.mtp_depth2 && P.Tm >= 3 && P.has_mtp;
@@ -6294,6 +6627,7 @@ static bool set_knob_body(Engine::Impl& P, const std::string& name, int v) {
         P.ids_doorbell_injected = false;
     } else if (name == "stage_bufs") {
         if(P.stage_priority>=2)return false;
+        if(P.fast_stage_owner && P.fast_stage_owner->knob_locked())return false;   // cells past the ring may be lent
         P.stage_bufs=std::clamp(v,2,P.stage_alloc);P.stage_priority=1;
     } else if (name == "mtp_min_p") {                     // percent
         P.opt.mtp_min_p = (float) std::clamp(v, 0, 100) / 100.0f;
@@ -6302,11 +6636,12 @@ static bool set_knob_body(Engine::Impl& P, const std::string& name, int v) {
     } else {
         return false;
     }
-    P.stage_next = 0;
+    if (!P.fast_stage_owner || P.fast_stage_owner->engine_owned()) P.stage_next = 0;   // a lent / kept ring: untouched
     return true;
 }
 
 bool Engine::set_switch(const std::string& name, bool on) {
+    if (fast_entry_refused(p_.get())) return false;        // no drain proof: before any side effect
     clear_prompt_end();
     p_->clear_mtp_graphs();                               // W8-GPUSAMP: draft graphs are recaptured
     Impl& P = *p_;
@@ -6423,7 +6758,10 @@ bool Engine::mtp_async_h2d() const noexcept { return p_->mtp_async_h2d && p_->mt
 bool Engine::dsa_scores_reg() const noexcept { return p_->dsa_scores_reg_on && p_->opt.dsa_scores_compact; }   // W229
 uint64_t Engine::mtp_cache_misses() const noexcept { return p_ ? p_->mtp_cache_misses : 0; }   // W229 (W215 Part B)
 bool Engine::mtp_draft_graph() const noexcept { return p_ && p_->mtp_split_graph; }   // W234 C1-b
-bool Engine::reset_heat_new_prompt() noexcept { return p_ && p_->reset_heat_new_prompt(); }   // W234 Part 3a
+bool Engine::reset_heat_new_prompt() noexcept {   // W234 Part 3a (no drain proof: the cache is not touched)
+    if (fast_entry_refused(p_.get())) return false;
+    return p_ && p_->reset_heat_new_prompt();
+}
 bool Engine::aged_reset_new_prompt() const noexcept {
     return p_ && p_->aged_reset_new_prompt && p_->bytes_on && p_->ea.aged_lfu_enabled();
 }
@@ -6452,6 +6790,7 @@ void Engine::stop_transfer_diagnostics() noexcept {
 }
 
 bool Engine::open(const Model& model, const EngineOptions& opt, std::string& err) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     if (opt.prefill_auto < 0 || (opt.prefill_auto > 0 &&
         (opt.prefill_group != 0 || opt.prefill_expert_mmq || opt.prefill_expert_mmq_contract != 0 ||
          opt.layer_major_prefill || opt.layer_major_overlap))) {
@@ -7555,6 +7894,7 @@ bool Engine::open(const Model& model, const EngineOptions& opt, std::string& err
 /// by throwing) into errors; any failure marks the engine as needing reset() (a pass may have half-advanced its state,
 /// posted stager jobs or left a capture behind) - Task O-4 / O-7.
 template <class F> static bool guarded(Engine::Impl& P, std::string& err, F f) {
+    if (fast_entry_refused(&P, &err)) return false;
     if (!P.broken.empty()) { err = "glm engine: unusable after an earlier failure (" + P.broken + ")"; return false; }
     if (P.cleanup_error) { return !P.unusable(err); }
     if (P.needs_reset && !P.in_pass) { err = "glm engine: an earlier pass failed; reset() first"; return false; }
@@ -7582,6 +7922,8 @@ template <class F> static bool guarded(Engine::Impl& P, std::string& err, F f) {
 }
 
 void Engine::reset() {
+    // no drain proof: no stager wait, no stream synchronize, no cache update (the DLL may still use them)
+    if (fast_entry_refused(p_.get())) return;
     clear_prompt_end();
     telemetry::PublicGuard strata_api_(p_->diag,telemetry::Api::Reset);
     p_->reset_sequence(p_->needs_reset || p_->failure_invalidate);
@@ -7594,6 +7936,7 @@ bool Engine::prompt_end_failure_fatal() const noexcept {
     return p_ && (p_->needs_reset || p_->cleanup_error || !p_->broken.empty());
 }
 bool Engine::prepare_prompt_end(std::string& err) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     Impl& P=*p_;
     if(P.prompt_end_prepare_attempted) {
         err=P.prompt_snapshot_error;return bool(P.prompt_end && P.prompt_end->host);
@@ -7615,6 +7958,7 @@ uint64_t Engine::prompt_end_bytes() const noexcept {
     return p_ && p_->prompt_end && p_->prompt_end->valid ? p_->prompt_end->bytes : 0;
 }
 bool Engine::save_prompt_end(std::string& err) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     clear_prompt_end();
     Impl& P=*p_;
     auto optional_failure=[&](const char* reason) {
@@ -7668,6 +8012,7 @@ bool Engine::save_prompt_end(std::string& err) {
     return ok && !optional;
 }
 bool Engine::restore_prompt_end(std::string& err) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     Impl& P=*p_;
     if(!P.prompt_end || !P.prompt_end->valid || (P.vision_sequence && !P.opt.image_prefix_reuse) || P.pos<P.prompt_end->pos ||
        (P.prompt_end->vision && !P.opt.image_prefix_reuse)) {
@@ -7713,29 +8058,99 @@ static PrefixLayout engine_prefix_layout(const Engine::Impl& P);
 // W239 build 5 Part 3 bit 2: import_prefix stages arrays of kImportStageMin bytes and more, in pieces of at most
 // kImportStageChunk (and at most pool_blob, one staging buffer)
 constexpr size_t kImportStageMin = size_t(1) << 20, kImportStageChunk = size_t(4) << 20;
+// A native image's whole check (format, mode, shape, bytes, rows, every cache's capacity and stride) on the host
+// only, with no side effect: import_prefix runs it before clear_prompt_end / guarded / reset_sequence, so a refusal
+// leaves the resident sequence and the prompt-end snapshot as they were.  Returns n.
+static int64_t native_import_precheck(const Engine::Impl& P, const PrefixImage& image, const PrefixImageFormatInfo& fmt,
+                                      bool check_finite, bool* ignored_nextn, std::string& err) {
+    if(P.kvq_mode==0 || fmt.kv_quant!=P.kvq_mode || fmt.latent_row_bytes!=P.lat_row) {
+        err=std::string("prefix import: kv_cache_quant ")+kvq::name(fmt.kv_quant)+" (native) does not match the engine's "+
+            kvq::name(P.kvq_mode);
+        return -1;
+    }
+    const int64_t n=prefix_image_check_layout(image,engine_prefix_layout(P),P.opt.context,ignored_nextn,err,check_finite);
+    if(n<1)return -1;
+    auto cache_ok=[&](const DsaCache& c) {
+        if(n>c.cap || c.latent_quant!=P.kvq_mode || !c.latent){err="prefix import: native latent does not fit an MLA cache";return false;}
+        return true;
+    };
+    for(const Layer& l:P.L)if(!l.kda && !cache_ok(l.cache))return -1;
+    if(P.has_mtp && !cache_ok(P.mtp.cache))return -1;
+    return n;
+}
 bool Engine::import_prefix(const PrefixImage& image, std::string& err) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     Impl& P=*p_;
-    clear_prompt_end();
     // W239 build 5 Part 3 bit 1: fast_prefill sets import_skip_finite for its own call (a verified in-memory image);
-    // read and cleared here, so every other import (files, callers) keeps the finiteness scan
+    // read and cleared here, so every other import (files, callers) keeps the finiteness scan.  Both one-shot
+    // permissions are consumed first, also when the image is refused below.
     const bool check_finite = !P.import_skip_finite;
     P.import_skip_finite = false;
     const int allow_kv_in_place_quant = P.import_kv_in_place_quant;
     P.import_kv_in_place_quant = -1;
+    // The format is decided once (prefix_image_classify).  A call without the fast prefill's kv_in_place permission
+    // (every public call: nothing has written the device for it) is classified - a native image fully checked, a
+    // kv_in_place image refused - before any side effect, so a refusal keeps the resident sequence and the prompt-end
+    // snapshot (no clear_prompt_end, no guarded failure, no reset_sequence).  An exception there (the checks allocate)
+    // becomes err outside guarded.  Only the fast prefill's own kv_in_place call (the DLL may already have written the
+    // device) is classified inside guarded(), its cleanup after a refusal unchanged.
+    const bool fast_in_place = allow_kv_in_place_quant >= 0;
+    PrefixImageFormatInfo fmt;
+    int64_t native_n=0;
+    bool native_ignored=false;
+    if(!fast_in_place) {
+        try {
+            if(!prefix_image_classify(image,fmt,err))return false;
+            if(fmt.format==PrefixImageFormat::KvInPlace) {
+                err="prefix import: kv_in_place image is only accepted from an in-flight fast prefill call";
+                return false;
+            }
+            if(fmt.native()) {
+                native_n=native_import_precheck(P,image,fmt,check_finite,&native_ignored,err);
+                if(native_n<1)return false;
+            }
+        } catch(const std::exception& e) {
+            try { err=std::string("prefix import: ")+e.what(); } catch(...) { err.clear(); }
+            return false;
+        } catch(...) {
+            try { err="prefix import: unknown exception in the image check"; } catch(...) { err.clear(); }
+            return false;
+        }
+    }
+    clear_prompt_end();
     return guarded(*p_,err,[&]() -> bool {
         P.reset_sequence(false);
         if(P.unusable(err) || P.needs_reset){if(err.empty())err="engine needs reset";return false;}
-        bool ignored_nextn=false;
-        const bool kv_in_place = image.get("kv_in_place") == "1";
+        // once a copy from `image` is queued, every return (a failed ECK, a size refusal, an exception unwinding
+        // through guarded) first drains P.s - the ring pieces and the re-quantize staging are on it - so the caller may
+        // free the image as soon as this returns.
+        struct ImportDrain {
+            cudaStream_t stream = nullptr;
+            bool synced = false;
+            ~ImportDrain() noexcept {
+                if (!synced && stream) { (void)cudaStreamSynchronize(stream); (void)cudaGetLastError(); }
+            }
+        } drain{P.s, false};
+        if(fast_in_place) {
+            if(!prefix_image_classify(image,fmt,err))return false;
+            if(fmt.native()) {
+                native_n=native_import_precheck(P,image,fmt,check_finite,&native_ignored,err);
+                if(native_n<1)return false;
+            }
+        }
+        const bool native=fmt.native();
+        bool ignored_nextn=native_ignored;
+        const bool kv_in_place = fmt.format == PrefixImageFormat::KvInPlace;
         if (kv_in_place && allow_kv_in_place_quant < 0) {
             err = "prefix import: kv_in_place image is only accepted from an in-flight fast prefill call";
             return false;
         }
-        if (kv_in_place && !fast_kv_in_place_import_quant_matches(allow_kv_in_place_quant, P.kvq_mode)) {
+        if (kv_in_place && !fast_kv_in_place_import_three_way(allow_kv_in_place_quant,
+                                                              image.find_meta(kFastKvInPlaceQuantMeta), P.kvq_mode)) {
             err = "prefix import: kv_in_place image quant mode does not match engine kv_cache_quant";
             return false;
         }
-        const int64_t n = kv_in_place
+        const int64_t n = native ? native_n : kv_in_place
             ? fastpf::check_kv_in_place_layout(image, engine_prefix_layout(P), P.opt.context, &ignored_nextn, err, check_finite)
             : prefix_image_check_layout(image, engine_prefix_layout(P), P.opt.context, &ignored_nextn, err, check_finite);
         if(n<1)return false;
@@ -7751,6 +8166,9 @@ bool Engine::import_prefix(const PrefixImage& image, std::string& err) {
         auto h2d=[&](void* dst,const PrefixArray* a,size_t bytes) -> bool {
             if(!a || a->data.size()!=bytes){err="prefix import: size of "+(a?a->name:std::string("?"));return false;}
             if(can_stage && bytes>=kImportStageMin) {
+                if(!P.stage_ring_owned()) {                // before the cursor, the events and the copies
+                    err="prefix import: the staging ring is not the engine's (fast prefill holds it)";return false;
+                }
                 const uint8_t* src=a->data.data();
                 uint8_t* out=static_cast<uint8_t*>(dst);
                 for(size_t off=0;off<bytes;off+=chunk_cap) {
@@ -7758,7 +8176,9 @@ bool Engine::import_prefix(const PrefixImage& image, std::string& err) {
                     const int k=P.stage_next;
                     P.stage_next=(P.stage_next+1)%P.stage_bufs;
                     if(P.stage_used[k])ECK(cudaEventSynchronize(P.stage_ev[k]));
-                    P.copier->copy(P.stage_buf[k],src+off,take);
+                    if(!P.stage_copy(P.stage_buf[k],src+off,take)) {
+                        err="prefix import: the staging ring is not the engine's (fast prefill holds it)";return false;
+                    }
                     ECK(cudaMemcpyAsync(out+off,P.stage_buf[k],take,cudaMemcpyHostToDevice,P.s));
                     ECK(cudaEventRecord(P.stage_ev[k],P.s));
                     P.stage_used[k]=true;
@@ -7771,7 +8191,10 @@ bool Engine::import_prefix(const PrefixImage& image, std::string& err) {
         auto mla=[&](DsaCache c,const std::string& p) -> bool {
             if(n>c.cap){err="prefix import: n exceeds the MLA cache";return false;}
             if(!kv_in_place) {
-                if(P.kvq_mode) {                          // KV quant: F16 image rows -> staged on the device -> quantized
+                if(native) {                              // the stored rows byte for byte (precheck: mode, stride, cap)
+                    if(c.latent_quant!=P.kvq_mode){err="prefix import: native latent mode of "+p;return false;}
+                    if(!h2d(c.latent,image.find(p+"latent"),size_t(n)*size_t(P.lat_row)))return false;
+                } else if(P.kvq_mode) {                   // KV quant: F16 image rows -> staged on the device -> quantized
                     const PrefixArray* a=image.find(p+"latent");
                     const size_t row=size_t(kLatent)*sizeof(uint16_t);
                     if(!a || a->data.size()!=size_t(n)*row){err="prefix import: size of "+(a?a->name:std::string("?"));return false;}
@@ -7811,14 +8234,22 @@ bool Engine::import_prefix(const PrefixImage& image, std::string& err) {
         if(const PrefixArray* lg=image.find("logits"))
             if(!h2d(P.logits,lg,size_t(kVocab)*sizeof(float)))return false;
         ECK(cudaStreamSynchronize(P.s));
+        drain.synced=true;
         P.pos=n;P.mpos=P.has_mtp?n:0;P.n_pend=0;P.pend_tok[0]=P.pend_tok[1]=-1;
         if(ignored_nextn)std::fprintf(stderr,"glm engine: prefix import ignored the image's NextN state (NextN not loaded)\n");
         return P.state_hash_final(err);
     });
 }
 bool Engine::export_prefix(PrefixImage& image, std::string& err) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
+    return export_prefix(image, err, PrefixExportOptions{});
+}
+bool Engine::export_prefix(PrefixImage& image, std::string& err, const PrefixExportOptions& opt) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     Impl& P=*p_;
     image=PrefixImage{};
+    // the stored rows of a q8 / q4 latent cache as they are (an fp16 engine ignores the option: no change)
+    const bool native=opt.native_kv && P.kvq_mode!=0;
     if(P.vision_sequence || P.pos<1 || P.n_pend!=0 || (P.has_mtp && P.mpos!=P.pos)) {
         err="prefix export needs a text prompt boundary (pos >= 1, no pending NextN rows, mpos == pos)";return false;
     }
@@ -7845,7 +8276,10 @@ bool Engine::export_prefix(PrefixImage& image, std::string& err) {
     };
     auto mla=[&](const DsaCache& c,int layer) -> bool {
         const std::string p="mla/"+std::to_string(layer)+"/";
-        if(P.kvq_mode) {                                  // KV quant: dequantized to the standard F16 image rows
+        if(native) {                                      // one D2H of the stored rows (no kernel, no staging)
+            if(n>c.cap || c.latent_quant!=P.kvq_mode || !c.latent){err="prefix export: native latent of "+p+" unsuitable";return false;}
+            if(!d2h(image.put(p+"latent","u8",{n,P.lat_row},false),c.latent))return false;
+        } else if(P.kvq_mode) {                           // KV quant: dequantized to the standard F16 image rows
             PrefixArray& a=image.put(p+"latent","f16",{n,kLatent},false);
             const size_t row=size_t(kLatent)*sizeof(uint16_t);
             for(int64_t r0=0;r0<n;r0+=P.kKvqStageRows) {
@@ -7892,6 +8326,11 @@ bool Engine::export_prefix(PrefixImage& image, std::string& err) {
     image.meta={{"position",std::to_string(n)},{"mpos",P.has_mtp?std::to_string(n):"0"},{"nextn",P.has_mtp?"1":"0"},
                 {"raw_rows",std::to_string(R)},{"raw_begin",std::to_string(n-R)},{"producer","strata-glm-prod-export"},
                 {"layout","prod-v1"},{"dsa_raw_capacity",std::to_string(raw_cap)}};
+    if(native) {                                          // the three native keys (fp16 / F16 images: none)
+        image.meta.emplace_back(kPrefixMetaKvQuant,kvq::name(P.kvq_mode));
+        image.meta.emplace_back(kPrefixMetaLatentRowBytes,std::to_string(P.lat_row));
+        image.meta.emplace_back(kPrefixMetaLatentFormat,kvq::latent_format(P.kvq_mode));
+    }
     return true;
     } catch(const std::bad_alloc&) {
         if(!drain.synced && P.s){(void)cudaStreamSynchronize(P.s);(void)cudaGetLastError();drain.synced=true;}
@@ -7906,6 +8345,7 @@ static PrefixLayout engine_prefix_layout(const Engine::Impl& P) {
     lay.nextn=P.has_mtp;
     lay.kda_heads=kKdaHeads;lay.kda_dim=kKdaDim;lay.kda_inner=kKdaInner;lay.latent=kLatent;lay.idx=kIdxDim;
     lay.embd=kEmbd;lay.vocab=kVocab;
+    lay.kv_quant=P.kvq_mode;lay.latent_row_bytes=P.lat_row;   // a native image only in its own mode
     return lay;
 }
 
@@ -7980,14 +8420,31 @@ bool Engine::fast_prefill_run(const int32_t* ids, int n, const ImageEmbeddings* 
     if (P.unusable(why)) return finish(false, "refused", "engine_unusable", why);
     if (P.needs_reset || P.in_pass) return finish(false, "refused", "needs_reset", "glm engine: an earlier pass failed; reset() first");
     if (P.fast_lent) return finish(false, "refused", "span_lent", "");
+    if (P.fast_no_proof()) return finish(false, "refused", "quarantined", "");   // the frame below may still be the DLL's
     if (!ids || n < 1 || int64_t(n) > P.opt.context || n > kFastMaxTotal) return finish(false, "refused", "prompt_length", "");
-    PrefixImageRows image_rows{};                         // B1: the DLL's view of *images (valid during this call)
+    // The records the DLL gets by pointer live in the engine (fast_call_guard.hpp), never on this stack: a call without a
+    // drain proof leaves them with everything else the DLL may still use.  Cleared here; the sink goes at this call's end
+    // unless the call left no proof (frame_scrub).
+    FastCallFrame& F = P.fast_call;
+    F.begin();
+    struct FrameScrub {
+        Impl& p;
+        ~FrameScrub() {
+            if (p.fast_no_proof()) return;                // the DLL may still read all of it
+            p.fast_call.sink.reset();
+            p.fast_call.release_image();
+        }
+    } frame_scrub{P};
+    PrefixImageRows& image_rows = F.image_rows;           // B1: the DLL's view of the frame's copy of *images
     if (images) {                                         // B1: refusals before anything changes (the caller falls back)
         if (!fast_prefill_images_ready(&why)) return finish(false, "refused", why, "");
         if (!fast_image_rows_check(images->positions.data(), images->positions.size(), images->rows.data(),
                                    images->rows.size(), n, why))
             return finish(false, "refused", why, "");
-        image_rows = fast_image_rows_f32(images->positions.data(), images->positions.size(), images->rows.data());
+        // the positions and rows are copied into the frame: a call without a drain proof may leave a DLL transfer of
+        // them in flight after the caller freed its vectors
+        if (!F.hold_image(images->positions.data(), images->positions.size(), images->rows.data(), images->rows.size()))
+            return finish(false, "refused", "frame", "fast prefill frame: the image rows could not be copied");
     }
     if (stop && stop->load()) return finish(false, "cancelled", "stop", "cancelled");
     const bool allow_chunk_iq = fo.api == 2 && fo.faces == 1 && P.fast_api.has_chunk_iq();
@@ -7998,27 +8455,46 @@ bool Engine::fast_prefill_run(const int32_t* ids, int n, const ImageEmbeddings* 
     if (!fast_check_plan(plan, n, fo, P.fast_usable0, why)) return finish(false, "refused", why, "");
     if (plan.iq_chunk != 0 && !allow_chunk_iq) return finish(false, "refused", "chunk_iq_unsupported", "");
     if (plan.kv_in_place && !allow_kv_in_place) return finish(false, "refused", "kv_in_place_unsupported", "");
-    std::array<PrefixKvLayer, kFastKvInPlaceLayers> kv_layers{};
-    PrefixKvInPlace kv_in_place_arg{};
+    std::array<PrefixKvLayer, kFastKvInPlaceLayers>& kv_layers = F.kv_layers;
+    PrefixKvInPlace& kv_in_place_arg = F.kv;
     int sent_kv_in_place_quant = -1;
     if (plan.kv_in_place) {
         size_t idx = 0;
         const int64_t need_cap = int64_t(fast_align_up(uint64_t(n), 4));
+        // each latent / pooled base is device memory of the DLL's device (fast_kv_in_place_device_ok); a failed query
+        // refuses too, and its error is cleared so it cannot surface in a later call
+        const int kv_dev = P.fast_dev;
+        bool kv_off_device = false;
+        auto on_kv_device = [kv_dev](const void* p) -> bool {
+            cudaPointerAttributes a{};
+            const cudaError_t e = cudaPointerGetAttributes(&a, p);
+            if (e != cudaSuccess) (void) cudaGetLastError();
+            return fast_kv_in_place_device_ok(e == cudaSuccess, a.type == cudaMemoryTypeDevice, a.device, kv_dev);
+        };
         auto push_layer = [&](int32_t layer_id, const DsaCache& c) -> bool {
             if (idx >= kFastKvInPlaceLayers || !c.latent || !c.pooled || c.cap < need_cap || c.latent_quant != P.kvq_mode ||
                 (reinterpret_cast<uintptr_t>(c.latent) % kFastAlign) != 0 ||
                 (reinterpret_cast<uintptr_t>(c.pooled) % kFastAlign) != 0) {
                 return false;
             }
+            if (!on_kv_device(c.latent) || !on_kv_device(c.pooled)) {
+                kv_off_device = true;
+                return false;
+            }
             kv_layers[idx++] = PrefixKvLayer{layer_id, int32_t(c.cap), c.latent, c.pooled};
             return true;
         };
+        auto kv_refused = [&](const char* layout_detail) {
+            return kv_off_device
+                ? finish(false, "refused", "kv_in_place_device", "fast prefill: an MLA cache is not device memory of the fast prefill device")
+                : finish(false, "refused", "kv_in_place_layout", layout_detail);
+        };
         for (size_t il = 0; il < P.L.size(); ++il) {
             if (!P.L[il].kda && !push_layer(int32_t(il), P.L[il].cache))
-                return finish(false, "refused", "kv_in_place_layout", "fast prefill: trunk MLA cache unsuitable for kv_in_place");
+                return kv_refused("fast prefill: trunk MLA cache unsuitable for kv_in_place");
         }
         if (!P.has_mtp || !push_layer(kPrefixNextN, P.mtp.cache) || idx != kFastKvInPlaceLayers)
-            return finish(false, "refused", "kv_in_place_layout", "fast prefill: expected 12 MLA layers (11 trunk + NextN) for kv_in_place");
+            return kv_refused("fast prefill: expected 12 MLA layers (11 trunk + NextN) for kv_in_place");
         kv_in_place_arg = fast_make_kv_in_place_arg(P.kvq_mode, kv_layers.data());
         if (kv_in_place_arg.struct_size != sizeof(PrefixKvInPlace))
             return finish(false, "refused", "kv_in_place_unsupported", "fast prefill: unsupported kv_cache_quant mode for kv_in_place");
@@ -8028,7 +8504,14 @@ bool Engine::fast_prefill_run(const int32_t* ids, int n, const ImageEmbeddings* 
     info.iq_chunk = plan.iq_chunk;
     info.kv_in_place = plan.kv_in_place;
     info.tier = plan.tier;
-    std::string program, report;
+    try {                                                 // the DLL's tokens and passes, in the frame
+        F.ids.assign(ids, ids + n);
+        F.passes.assign(plan.passes.begin(), plan.passes.end());
+    } catch (const std::exception& e) {
+        return finish(false, "refused", "frame", std::string("fast prefill frame: ") + e.what());
+    }
+    std::string& program = F.program;
+    std::string& report = F.report;
     try {                                                 // the per-request program (model.tsv) and the DLL's report
         const std::string stem = "fp-" + std::to_string(fast_process_id()) + "-" + std::to_string(++P.fast_seq);
         const std::filesystem::path dir(fo.report_dir);
@@ -8038,7 +8521,7 @@ bool Engine::fast_prefill_run(const int32_t* ids, int n, const ImageEmbeddings* 
     } catch (const std::exception& e) {
         return finish(false, "refused", "program", std::string("fast prefill program: ") + e.what());
     }
-    std::unique_ptr<FastPrefillSink> sink;
+    std::unique_ptr<FastPrefillSink>& sink = F.sink;      // emit's user, in the frame
     // W239 Part 3 bit 0: the pooled, unzeroed image arrays (the sink gives them back if it never hands out an image)
     const bool pooled = (P.fast_opt_mask & kFastOptPool) &&
                         static_cast<bool>(plan.kv_in_place ? fo.make_sink_kv_in_place_pooled : fo.make_sink_pooled);
@@ -8052,6 +8535,7 @@ bool Engine::fast_prefill_run(const int32_t* ids, int n, const ImageEmbeddings* 
     }
     catch (const std::exception& e) { why = e.what(); }
     if (!sink) return finish(false, "refused", "sink", "fast prefill: no sink (" + why + ")");
+    if (plan.kv_in_place) sink->set_kv_in_place_quant(sent_kv_in_place_quant);   // written into the image (3-way check)
     if (!P.fast_guard(why)) return finish(false, "refused", "guard", why);   // a fresh deadline for this call
     size_t free_b = 0, total_b = 0;
     {
@@ -8060,12 +8544,109 @@ bool Engine::fast_prefill_run(const int32_t* ids, int n, const ImageEmbeddings* 
         if (m != cudaSuccess) { (void) cudaGetLastError(); return finish(false, "refused", "meminfo", ""); }
     }
     info.free_before_call = free_b;                       // the reserve check's value; the DLL thread's replaces it
-    // ---- lend: el_update(n, 0), drain, pf_clear, segment 0 cut at keep
-    PrefixBorrow borrow{};
+    // ---- prefix DLL v3.3 (opt-in; fast_v33_flags 0 by default: the v3.2 entries below as before).  The call's options
+    // are built and checked here, before the lend changes anything: an IQ stage that cannot be set up (its state's
+    // allocation, a slot, the stage check) drops IQ_RING for this call only; options that do not pass refuse the call.
+    FastV33CallIn v33_in;
+    v33_in.flags = P.fast_v33_flags;
+    v33_in.weight_generation = P.fast_weight_generation;
+    v33_in.images = images ? &image_rows : nullptr;
+    v33_in.kv = plan.kv_in_place ? &kv_in_place_arg : nullptr;
+    v33_in.owner = P.fast_stage_owner.get();
+    v33_in.staging = P.fast_staging;
+    v33_in.staging_bytes = P.fast_staging_bytes;
+    v33_in.stage_bufs = P.stage_bufs;
+    v33_in.stage_alloc = P.stage_alloc;
+    v33_in.slots = P.fast_v33_slots;
+    v33_in.cell_bytes = P.pool_blob;
+    v33_in.need = P.fast_iq_need;
+    v33_in.pool = P.copier.get();
+    v33_in.pool_copy = [](void* pool, void* d, const void* src, uint64_t bytes) {
+        static_cast<CopyPool*>(pool)->copy(d, src, size_t(bytes));
+    };
+    const FastV33CallOut v33c = fast_v33_preflight(
+        v33_in, [&P](int k) noexcept -> void* { return k >= 0 && k < Impl::kStage ? P.stage_buf[k] : nullptr; }, F.iq,
+        F.v33, []() noexcept { return new (std::nothrow) FastIqCallState; });
+    if (*v33c.refused) return finish(false, "refused", "v33_options", std::string("fast prefill v3.3: ") + v33c.refused);
+    if (*v33c.dropped) std::fprintf(stderr, "WARN fast_prefill: IQ_RING off for this call (%s)\n", v33c.dropped);
+    const uint32_t v33 = v33c.flags;
+    // ---- lend: el_update(n, 0), drain, pf_clear, (IQ_RING: the staging token), segment 0 cut at keep.  From the lend
+    // on, call_guard gives the span back on an exit before the dispatch (or after a proven call) and quarantines a
+    // dispatched call that has no proof, whatever its features; stage_lease does the same for the staging token.
+    FastStageLease stage_lease(P.fast_stage_owner.get());
+    struct CallOps {
+        Impl& p;
+        bool give_back() noexcept {                       // as a call that never reached the DLL: fast_return(proof)
+            try {
+                std::string w;
+                FastDeviceScope on5090(p.fast_dev);
+                return p.fast_return(true, w);
+            } catch (...) {
+                p.needs_reset = true;
+                try { if (p.broken.empty()) p.broken = "fast prefill return: threw"; } catch (...) {}
+                return false;
+            }
+        }
+        void quarantine() noexcept { p.fast_quarantine_mark(); }
+    } call_ops{P};
+    FastCallGuard<CallOps> call_guard(call_ops);
+    PrefixBorrow& borrow = F.borrow;
+    // ---- the DLL call's two closures, built before the lend: from the cut to the dispatch nothing allocates (a
+    // failure here refuses the call with nothing lent; the closures read borrow / done through the frame)
+    PrefixCompletion& done = F.done;
+    int rc = -1;
+    bool called = false;
+    std::string dll_err;
+    size_t fb = 0, fa = 0, tb = 0;
+    double dll_ms = 0;
+    const FastRunBorrowedFn run = fo.api == 2 ? P.fast_api.run_borrowed_v2 : P.fast_api.run_borrowed_v1;
+    const FastRunBorrowedImgFn run_img = images ? P.fast_api.run_borrowed_img_v1 : nullptr;   // B1
+    const FastRunBorrowedV3Fn run_v3 = (!images && plan.kv_in_place) ? P.fast_api.run_borrowed_v3 : nullptr;
+    const FastRunBorrowedImgV2Fn run_img_v2 = (images && plan.kv_in_place) ? P.fast_api.run_borrowed_img_v2 : nullptr;
+    const PrefixImageRows* const img_arg = images ? &image_rows : nullptr;
+    const PrefixKvInPlace* const kv_arg = plan.kv_in_place ? &kv_in_place_arg : nullptr;
+    const FastRunBorrowedV33Fn run_v33 = v33 ? P.fast_api.run_borrowed_v33 : nullptr;
+    const FastRunOptions33* const v33_arg = &F.v33;
+    const FastPiErrorFn pi_error = P.fast_api.pi_error;
+    const int dev = P.fast_dev;
+    void* const handle = P.fast_handle;
+    const char* const pack = P.fast_pack.c_str();
+    const char* const program_c = program.c_str();
+    const char* const report_c = report.c_str();
+    const int32_t* const tokens = F.ids.data();
+    const int* const pass_data = F.passes.data();
+    const int pass_count = int(F.passes.size());
+    FastPrefillSink* const user = sink.get();
+    volatile uint32_t* const cell = &P.fast_stop_cell;
+    std::function<void()> job, tick;
+    try {
+        job = [&] {
+            if (cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); dll_err = "cudaSetDevice on the DLL thread"; return; }
+            if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); fb = 0; }
+            called = true;
+            const auto t0 = Clock::now();
+            rc = run_v33    ? run_v33(handle, program_c, pack, tokens, n, pass_data, pass_count, report_c,
+                                      &fast_prefill_emit, user, &borrow, &done, v33_arg)
+               : run_img_v2 ? run_img_v2(handle, program_c, pack, tokens, n, pass_data, pass_count, report_c,
+                                         &fast_prefill_emit, user, &borrow, &done, img_arg, kv_arg)
+               : run_v3     ? run_v3(handle, program_c, pack, tokens, n, pass_data, pass_count, report_c,
+                                     &fast_prefill_emit, user, &borrow, &done, kv_arg)
+               : run_img    ? run_img(handle, program_c, pack, tokens, n, pass_data, pass_count, report_c,
+                                      &fast_prefill_emit, user, &borrow, &done, img_arg)
+                            : run(handle, program_c, pack, tokens, n, pass_data, pass_count, report_c,
+                                  &fast_prefill_emit, user, &borrow, &done);
+            dll_ms = ms_since(t0);
+            if (rc != 0) { const char* m = pi_error(); dll_err = m ? m : ""; }   // pi::error: this thread's
+            if (cudaMemGetInfo(&fa, &tb) != cudaSuccess) { (void) cudaGetLastError(); fa = 0; }
+        };
+        tick = [&] { if (stop && stop->load(std::memory_order_relaxed)) *cell = 1u; };
+    } catch (const std::exception& e) {
+        return finish(false, "refused", "dispatch", std::string("fast prefill dispatch: ") + e.what());
+    }
     FastLendStep step = FastLendStep::Refused;
     try {
         FastDeviceScope on5090(P.fast_dev);
-        step = P.fast_lend(n, fast_plan_need(plan), free_b, borrow, why);
+        step = P.fast_lend(n, fast_plan_need(plan), free_b, borrow, why, (v33 & kFastFeatIqRing) ? &stage_lease : nullptr);
     } catch (const std::exception& e) {                   // the allocator's metadata may be half-updated (Codex V-3)
         if (P.broken.empty()) P.broken = std::string("fast prefill lend: ") + e.what();
         P.needs_reset = true;
@@ -8073,53 +8654,25 @@ bool Engine::fast_prefill_run(const int32_t* ids, int n, const ImageEmbeddings* 
     }
     if (step == FastLendStep::Refused) return finish(false, "refused", why, "");
     if (step == FastLendStep::Failed) { P.reset_sequence(false); return finish(false, "failed", why, "fast prefill lend: " + why); }
+    // ---- FAST-CUT-TO-DISPATCH (begin): no allocation from here to the dispatch (the closures exist already, the
+    // worker call posts a pointer to them); the host test scans this region
+    call_guard.lent();
     info.lend_bytes = borrow.bytes;
     // ---- the DLL on its thread; meanwhile this thread copies *stop into the STOP cell every 2 ms
     P.fast_stop_cell = 0;
     P.last_row = -1;                                      // the sequence is replaced or reset below
-    PrefixCompletion done{};
-    int rc = -1;
-    bool called = false;
-    std::string dll_err;
-    size_t fb = 0, fa = 0, tb = 0;
-    double dll_ms = 0;
-    {
-        const FastRunBorrowedFn run = fo.api == 2 ? P.fast_api.run_borrowed_v2 : P.fast_api.run_borrowed_v1;
-        const FastRunBorrowedImgFn run_img = images ? P.fast_api.run_borrowed_img_v1 : nullptr;   // B1
-        const FastRunBorrowedV3Fn run_v3 = (!images && plan.kv_in_place) ? P.fast_api.run_borrowed_v3 : nullptr;
-        const FastRunBorrowedImgV2Fn run_img_v2 = (images && plan.kv_in_place) ? P.fast_api.run_borrowed_img_v2 : nullptr;
-        const PrefixImageRows* const img_arg = images ? &image_rows : nullptr;
-        const PrefixKvInPlace* const kv_arg = plan.kv_in_place ? &kv_in_place_arg : nullptr;
-        const FastPiErrorFn pi_error = P.fast_api.pi_error;
-        const int dev = P.fast_dev;
-        void* const handle = P.fast_handle;
-        const char* const pack = P.fast_pack.c_str();
-        FastPrefillSink* const user = sink.get();
-        const std::vector<int>& passes = plan.passes;
-        volatile uint32_t* const cell = &P.fast_stop_cell;
-        P.fast_worker->call([&] {
-            if (cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); dll_err = "cudaSetDevice on the DLL thread"; return; }
-            if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); fb = 0; }
-            called = true;
-            const auto t0 = Clock::now();
-            rc = run_img_v2 ? run_img_v2(handle, program.c_str(), pack, ids, n, passes.data(), int(passes.size()), report.c_str(),
-                                         &fast_prefill_emit, user, &borrow, &done, img_arg, kv_arg)
-               : run_v3     ? run_v3(handle, program.c_str(), pack, ids, n, passes.data(), int(passes.size()), report.c_str(),
-                                     &fast_prefill_emit, user, &borrow, &done, kv_arg)
-               : run_img    ? run_img(handle, program.c_str(), pack, ids, n, passes.data(), int(passes.size()), report.c_str(),
-                                      &fast_prefill_emit, user, &borrow, &done, img_arg)
-                            : run(handle, program.c_str(), pack, ids, n, passes.data(), int(passes.size()), report.c_str(),
-                                  &fast_prefill_emit, user, &borrow, &done);
-            dll_ms = ms_since(t0);
-            if (rc != 0) { const char* m = pi_error(); dll_err = m ? m : ""; }   // pi::error: this thread's
-            if (cudaMemGetInfo(&fa, &tb) != cudaSuccess) { (void) cudaGetLastError(); fa = 0; }
-        }, [&] { if (stop && stop->load(std::memory_order_relaxed)) *cell = 1u; });
-    }
+    stage_lease.enter_call();                             // from here an exit without a proof keeps the trio ...
+    call_guard.dispatched();                              // ... and everything else the DLL was given (any feature)
+    P.fast_worker->call(job, tick);
+    // ---- FAST-CUT-TO-DISPATCH (end)
     if (fb) info.free_before_call = fb;
     info.free_after_call = fa;
     info.dll_ms = dll_ms;
     // ---- return: the drain proof gives segment 0 back and re-warms it; without it the engine is broken
-    const bool proof = !called || fast_completion_proof(done, borrow.epoch);   // not called: nothing was enqueued
+    // not called: nothing was enqueued.  The v3.3 entry also needs its worker threads joined and no CUDA error.
+    const bool proof = !called || (v33 ? fast_completion_proof_v33(done, borrow.epoch) : fast_completion_proof(done, borrow.epoch));
+    stage_lease.note_proof(proof);
+    call_guard.proof(proof);                              // no proof: quarantined now, even if fast_return throws
     bool returned = false;
     P.warm_evicted = 0;                                   // W157: this return's warm only (the INFO's warm_evicted)
     const auto t_warm = Clock::now();
@@ -8131,8 +8684,10 @@ bool Engine::fast_prefill_run(const int32_t* ids, int n, const ImageEmbeddings* 
         P.needs_reset = true;
         why = "return_threw";
     }
+    call_guard.returned();                                // fast_return ran: the guard has nothing left to do
     info.warm_ms = ms_since(t_warm);
     info.warm_evicted = P.warm_evicted;                   // W157: set by this return's warm (0 when it did not run)
+    (void) stage_lease.settle();                          // the trio back to the engine before import_prefix uses it
     if (!returned) return finish(false, "broken", why, P.broken.empty() ? std::string("fast prefill: span not returned") : P.broken);
     if (!called || rc != 0) {
         const bool cancelled = stop && stop->load();       // STOP reached the cell (PREFIX_LEASE_STOP) or came meanwhile
@@ -8231,6 +8786,8 @@ FastPrefillPlan Engine::fast_prefill_plan(int n) const {
 
 bool Engine::fast_prefill_on() const noexcept { return p_ && p_->fast_on; }
 
+bool Engine::fast_quarantined() const noexcept { return p_ && p_->fast_no_proof(); }
+
 bool Engine::fast_prefill_has_chunk_iq() const noexcept { return p_ && p_->fast_on && p_->fast_api.has_chunk_iq(); }
 
 bool Engine::fast_prefill_has_kv_in_place() const noexcept { return p_ && p_->fast_kv_in_place_active(); }
@@ -8238,12 +8795,14 @@ bool Engine::fast_prefill_has_kv_in_place() const noexcept { return p_ && p_->fa
 FastPrefillStatus Engine::fast_prefill_status() const { return p_ ? p_->fast_status : FastPrefillStatus{}; }
 
 bool Engine::step(int32_t token, std::vector<float>& logits, StepStats* stats, std::string& err) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     telemetry::PublicGuard strata_api_(p_->diag, telemetry::Api::Step);
     return strata_api_.result(forward_impl(&token, 1, logits, stats, err));
 }
 
 bool Engine::prefill(const int32_t* tokens, int n, std::vector<float>& logits, StepStats* stats, std::string& err,
                      const std::atomic<bool>* stop, const std::function<void(size_t,size_t)>& progress) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     telemetry::PublicGuard strata_api_(p_->diag, telemetry::Api::Prefill,
         [&](telemetry::AdmissionGate& gate) noexcept {
             try { p_->transfer_admit(gate, n); } catch (...) { gate.fail(); }
@@ -8253,6 +8812,7 @@ bool Engine::prefill(const int32_t* tokens, int n, std::vector<float>& logits, S
 bool Engine::prefill_images(const int32_t* tokens, int n, const ImageEmbeddings& images,
                             std::vector<float>& logits, StepStats* stats, std::string& err,
                             const std::atomic<bool>* stop, const std::function<void(size_t,size_t)>& progress) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     telemetry::PublicGuard strata_api_(p_->diag, telemetry::Api::Images);
     return strata_api_.result(guarded(*p_,err,[&]() -> bool {
     if(p_->opt.layer_major_overlap) {err="layer-major overlap currently admits text only";return false;}
@@ -8284,6 +8844,7 @@ bool Engine::prefill_images(const int32_t* tokens, int n, const ImageEmbeddings&
 bool Engine::prefill_images_from(const int32_t* tokens, int n, int64_t begin, const ImageEmbeddings& images,
                                  std::vector<float>& logits, StepStats* stats, std::string& err,
                                  const std::atomic<bool>* stop, const std::function<void(size_t,size_t)>& progress) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     telemetry::PublicGuard strata_api_(p_->diag, telemetry::Api::Images);
     return strata_api_.result(guarded(*p_,err,[&]() -> bool {
     Impl& P=*p_;
@@ -8806,6 +9367,7 @@ bool Engine::prefill_layer_major_group(const int32_t* tokens,int n,std::vector<f
 
 bool Engine::step_mtp(int32_t token, std::vector<int32_t>& emitted, StepStats* stats, std::string& err,
                       std::vector<float>* last_logits, int max_emit) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     telemetry::PublicGuard strata_api_(p_->diag, telemetry::Api::StepMtp);
     return strata_api_.result(guarded(*p_, err, [&] {
         return step_mtp_body(token, emitted, stats, err, last_logits, max_emit) &&
@@ -8815,6 +9377,7 @@ bool Engine::step_mtp(int32_t token, std::vector<int32_t>& emitted, StepStats* s
 
 bool Engine::step_mtp_sampling(int32_t token, std::vector<int32_t>& emitted, const MtpSampler& sampler,
                                StepStats* stats, std::string& err, std::vector<float>* last_logits, int max_emit) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     telemetry::PublicGuard strata_api_(p_->diag, telemetry::Api::StepMtp);
     return strata_api_.result(guarded(*p_, err, [&] {
         if (!sampler || max_emit < 1) { err="glm engine: invalid MTP sampling callback/budget"; return false; }
@@ -8827,6 +9390,7 @@ bool Engine::step_mtp_sampling(int32_t token, std::vector<int32_t>& emitted, con
 bool Engine::step_mtp_sampling(int32_t token, std::vector<int32_t>& emitted, const MtpSampler& sampler,
                                const MtpTopSampler& top, StepStats* stats, std::string& err,
                                std::vector<float>* last_logits, int max_emit) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     telemetry::PublicGuard strata_api_(p_->diag, telemetry::Api::StepMtp);
     return strata_api_.result(guarded(*p_, err, [&] {
         if (!sampler || !top || max_emit < 1) { err="glm engine: invalid MTP sampling callback/budget"; return false; }
@@ -8836,6 +9400,7 @@ bool Engine::step_mtp_sampling(int32_t token, std::vector<int32_t>& emitted, con
 }
 
 bool Engine::enable_trunk_pick(std::string& err) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     Impl& P = *p_;
     if (P.trunk_pick) return true;
     if (!P.logits) { err = "glm engine: not open"; return false; }
@@ -8851,6 +9416,7 @@ bool Engine::enable_trunk_pick(std::string& err) {
 bool Engine::trunk_pick() const noexcept { return p_ && p_->trunk_pick; }
 
 bool Engine::fetch_last_logits(std::vector<float>& logits, std::string& err) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     Impl& P = *p_;
     if (P.last_row < 0) return true;
     std::vector<float> row((size_t) kVocab);
@@ -9065,6 +9631,7 @@ bool Engine::step_mtp_body(int32_t token, std::vector<int32_t>& emitted, StepSta
 }
 
 bool Engine::forward(const int32_t* tokens, int T, std::vector<float>& logits, StepStats* stats, std::string& err) {
+    if (fast_entry_refused(p_.get(), &err)) return false;  // no drain proof: before any side effect
     telemetry::PublicGuard strata_api_(p_->diag, telemetry::Api::Forward);
     // Normal text serve sends prompt chunks through forward(), while prefill()
     // is used by layer-major/image callers. Decode/verify never exceeds 8 rows.

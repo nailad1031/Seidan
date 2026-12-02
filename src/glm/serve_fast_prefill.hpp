@@ -47,6 +47,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
@@ -65,6 +66,18 @@ inline std::string fast_info_token(std::string s) {
     for (char& c : s) if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '=') c = '_';
     return s;
 }
+
+/// FastPromptDriver::set_on_quarantine's hook: a plain noexcept function (no capture, nothing allocated to hold it).
+using QuarantineExit = void (*)() noexcept;
+/// Engine::fast_quarantined() when the engine type has it (the serve's Engine), else false (test doubles without it).
+template <class E>
+auto fast_driver_quarantined_impl(const E& e, int) noexcept -> decltype(bool(e.fast_quarantined())) {
+    return e.fast_quarantined();
+}
+template <class E>
+bool fast_driver_quarantined_impl(const E&, long) noexcept { return false; }
+template <class E>
+bool fast_driver_quarantined(const E& e) noexcept { return fast_driver_quarantined_impl(e, 0); }
 
 /// Calls progress(read, n) about once a second while alive; read follows elapsed / est_s and stops below n.
 class FastProgressTicker {
@@ -300,59 +313,77 @@ private:
             std::function<void(size_t, size_t)> of_total;
             if (partial && progress) of_total = [&progress, total](size_t read, size_t) { progress(read, total); };
             FastProgressTicker ticker(partial ? of_total : progress, size_t(n), tick_s);
-            ok = call(n, logits, st, err, info);          // fast_prefill, or (B1) fast_prefill_images
+            try {
+                ok = call(n, logits, st, err, info);      // fast_prefill, or (B1) fast_prefill_images
+            } catch (...) {
+                quarantine_exit_if();                     // no drain proof: ends here, no allocation
+                throw;
+            }
             ticker.stop();
         }
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        const std::string& route = info.route.empty() ? std::string(ok ? "fast" : "refused") : info.route;
-        int out = 1;
-        if (ok && route == "fast") out = 0;
-        else if (route == "cancelled") out = 2;
-        else if (route == "broken") out = 3;
-        // GLMNEXT-83 N5 (after decide 3 only): "refused" returns before the lend changed anything (engine.cu 7029-7075,
-        // fast_lend_sequence's check) - except a refused cut (reason cut_*), which comes after el_update / drain / pf_clear
-        // GLMNEXT-85 B1: the same for every refused image call (the caller then tries Option A / the current path)
-        else if ((last_keep_ || full) && route == "refused" && info.reason.rfind("cut_", 0) != 0) out = 4;
-        if (out == 2) ++cancels_;                         // W229 (W215 Part B): counters only, no output here
-        for (uint64_t f : {uint64_t(info.free_before_call), uint64_t(info.free_after_call)})
-            if (f && (!min_free_call_ || f < min_free_call_)) min_free_call_ = f;
-        if (route == "failed") ++fails_in_row_;           // GLMNEXT-83 breaker: cancelled / refused / broken not counted
-        else if (out == 0) fails_in_row_ = 0;
-        const FastCalibUpdate cu =
-            calib ? calib_.observe_fast(out == 0, ms, last_raw_s_, last_passes_) : FastCalibUpdate::Skip;
-        char line[kRequestLineCap];                       // W157: +3 keys; GLMNEXT-83: 1024 -> 1536 for the tail keys
-        int len = std::snprintf(line, sizeof line,
-                      "INFO fast_prefill_request route=%s fallback=%d n=%d passes=%d est_s=%.1f ms=%.1f dll_ms=%.1f "
-                      "convert_ms=%.1f import_ms=%.1f warm_ms=%.1f lend_bytes=%llu free_before_call=%llu "
-                      "free_after_call=%llu free_before_open=%llu free_after_open=%llu reason=%s "
-                      "warm_fix=%d warm_evicted=%llu mtp_stale=%llu",
-                      fast_info_token(route).c_str(), int(out == 1 || out == 4), n, info.passes, last_est_s_, ms,
-                      info.dll_ms, info.convert_ms, info.import_ms, info.warm_ms, (unsigned long long) info.lend_bytes,
-                      (unsigned long long) info.free_before_call, (unsigned long long) info.free_after_call,
-                      (unsigned long long) info.free_before, (unsigned long long) info.free_after_open,
-                      fast_info_token(info.reason).c_str(), info.warm_fix,
-                      (unsigned long long) info.warm_evicted, (unsigned long long) info.mtp_stale);
-        auto tail = [&](const char* fmt, auto... a) {     // append inside the buffer (a cut line stays a cut line)
-            if (len < 0 || size_t(len) >= sizeof line) return;
-            const int m = std::snprintf(line + len, sizeof line - size_t(len), fmt, a...);
-            len = m < 0 ? -1 : len + m;
-        };
-        if (!info.detail.empty()) tail(" detail=%s", fast_info_token(info.detail).c_str());
-        if (calib) tail(" est_raw_s=%.1f cold=%d calib=%s", last_raw_s_, int(cold), fast_calib_update_name(cu));
-        if (vision) tail(" vision_split=%d total=%zu", n, total);   // GLMNEXT-85 (vision prefix only)
-        if (vision && pin) tail("%s", " pin_split=1");          // GLMNEXT-32 Phase 2: Option A at split_eff = B
-        if (pin_prefix) tail(" pin_split=%d total=%zu", n, total);   // GLMNEXT-32 Phase 2 (text prefix [0, B))
-        if (full) tail(" vision_full=1 image_rows=%zu", image_rows);   // GLMNEXT-85 B1 (whole image prompt only)
-        // Keep default Tier 0 (v2_default, iq_chunk=0, kv_in_place=0) INFO lines backward-compatible.
-        const bool non_default_tier = (!info.tier.empty() && info.tier != "v2_default") || info.iq_chunk != 0 || info.kv_in_place;
-        if (non_default_tier)
-            tail(" tier=%s iq_chunk=%d kv_in_place=%d",
-                 fast_info_token(info.tier).c_str(), info.iq_chunk, int(info.kv_in_place));
-        if (print_) print_(line);
-        if (calib) print_calib_if_changed();
-        if (out == 3) throw std::runtime_error(err.empty() ? std::string("fast prefill: engine broken") : err);
-        if (out == 0 && progress) progress(size_t(n), partial ? total : size_t(n));
-        return out;
+        // From here to the return every step may allocate (the route, the INFO line, print_, the ERR text): with the
+        // engine quarantined, an exception from any of them ends the process through the fixed-text exit instead of
+        // unwinding into the request loop.  A quarantine is always reported as route broken (out 3).
+        try {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const std::string& route = info.route.empty() ? std::string(ok ? "fast" : "refused") : info.route;
+            int out = 1;
+            if (ok && route == "fast") out = 0;
+            else if (route == "cancelled") out = 2;
+            else if (route == "broken") out = 3;
+            // GLMNEXT-83 N5 (after decide 3 only): "refused" returns before the lend changed anything (engine.cu 7029-7075,
+            // fast_lend_sequence's check) - except a refused cut (reason cut_*), which comes after el_update / drain / pf_clear
+            // GLMNEXT-85 B1: the same for every refused image call (the caller then tries Option A / the current path)
+            else if ((last_keep_ || full) && route == "refused" && info.reason.rfind("cut_", 0) != 0) out = 4;
+            if (fast_driver_quarantined(engine_)) out = 3;    // whatever the route says
+            if (out == 2) ++cancels_;                         // W229 (W215 Part B): counters only, no output here
+            for (uint64_t f : {uint64_t(info.free_before_call), uint64_t(info.free_after_call)})
+                if (f && (!min_free_call_ || f < min_free_call_)) min_free_call_ = f;
+            if (route == "failed") ++fails_in_row_;           // GLMNEXT-83 breaker: cancelled / refused / broken not counted
+            else if (out == 0) fails_in_row_ = 0;
+            const FastCalibUpdate cu =
+                calib ? calib_.observe_fast(out == 0, ms, last_raw_s_, last_passes_) : FastCalibUpdate::Skip;
+            char line[kRequestLineCap];                       // W157: +3 keys; GLMNEXT-83: 1024 -> 1536 for the tail keys
+            int len = std::snprintf(line, sizeof line,
+                          "INFO fast_prefill_request route=%s fallback=%d n=%d passes=%d est_s=%.1f ms=%.1f dll_ms=%.1f "
+                          "convert_ms=%.1f import_ms=%.1f warm_ms=%.1f lend_bytes=%llu free_before_call=%llu "
+                          "free_after_call=%llu free_before_open=%llu free_after_open=%llu reason=%s "
+                          "warm_fix=%d warm_evicted=%llu mtp_stale=%llu",
+                          fast_info_token(route).c_str(), int(out == 1 || out == 4), n, info.passes, last_est_s_, ms,
+                          info.dll_ms, info.convert_ms, info.import_ms, info.warm_ms, (unsigned long long) info.lend_bytes,
+                          (unsigned long long) info.free_before_call, (unsigned long long) info.free_after_call,
+                          (unsigned long long) info.free_before, (unsigned long long) info.free_after_open,
+                          fast_info_token(info.reason).c_str(), info.warm_fix,
+                          (unsigned long long) info.warm_evicted, (unsigned long long) info.mtp_stale);
+            auto tail = [&](const char* fmt, auto... a) {     // append inside the buffer (a cut line stays a cut line)
+                if (len < 0 || size_t(len) >= sizeof line) return;
+                const int m = std::snprintf(line + len, sizeof line - size_t(len), fmt, a...);
+                len = m < 0 ? -1 : len + m;
+            };
+            if (!info.detail.empty()) tail(" detail=%s", fast_info_token(info.detail).c_str());
+            if (calib) tail(" est_raw_s=%.1f cold=%d calib=%s", last_raw_s_, int(cold), fast_calib_update_name(cu));
+            if (vision) tail(" vision_split=%d total=%zu", n, total);   // GLMNEXT-85 (vision prefix only)
+            if (vision && pin) tail("%s", " pin_split=1");          // GLMNEXT-32 Phase 2: Option A at split_eff = B
+            if (pin_prefix) tail(" pin_split=%d total=%zu", n, total);   // GLMNEXT-32 Phase 2 (text prefix [0, B))
+            if (full) tail(" vision_full=1 image_rows=%zu", image_rows);   // GLMNEXT-85 B1 (whole image prompt only)
+            // Keep default Tier 0 (v2_default, iq_chunk=0, kv_in_place=0) INFO lines backward-compatible.
+            const bool non_default_tier = (!info.tier.empty() && info.tier != "v2_default") || info.iq_chunk != 0 || info.kv_in_place;
+            if (non_default_tier)
+                tail(" tier=%s iq_chunk=%d kv_in_place=%d",
+                     fast_info_token(info.tier).c_str(), info.iq_chunk, int(info.kv_in_place));
+            if (print_) print_(line);
+            if (calib) print_calib_if_changed();
+            if (out == 3) {
+                const std::string msg = err.empty() ? std::string("fast prefill: engine broken") : err;
+                if (on_broken_) on_broken_(msg);              // the request is still alive up the stack (the serve's exit)
+                throw std::runtime_error(msg);
+            }
+            if (out == 0 && progress) progress(size_t(n), partial ? total : size_t(n));
+            return out;
+        } catch (...) {
+            quarantine_exit_if();
+            throw;
+        }
     }
 
 public:
@@ -375,8 +406,20 @@ public:
     /// free VRAM (bytes) a call reported before / after the DLL (0: none yet)
     uint64_t cancels() const noexcept { return cancels_; }
     uint64_t min_free_call() const noexcept { return min_free_call_; }
+    /// Called with the error text right before a "broken" call throws, while the request (its ids, its images) is
+    /// still alive up the stack: the serve's fast_quarantine_exit_code.  Empty (the default): nothing, the throw as before.
+    void set_on_broken(Print f) { on_broken_ = std::move(f); }
+    /// Called (noexcept, no argument, stored as a plain pointer) when the engine is quarantined and an exception left
+    /// the fast call or the steps after it (a std::bad_alloc while copying the route, formatting INFO, printing or
+    /// building the ERR text): the serve's fast_quarantine_exit_fixed_err, which writes a fixed ERR line and calls
+    /// std::_Exit without allocating.  nullptr (the default): the exception goes on as before.
+    void set_on_quarantine(QuarantineExit f) noexcept { on_quarantine_ = f; }
 
 private:
+    /// The engine is quarantined (no drain proof) and an exit is set: it runs (and does not come back in the serve).
+    void quarantine_exit_if() noexcept {
+        if (on_quarantine_ && fast_driver_quarantined(engine_)) on_quarantine_();
+    }
     void print_calib_if_changed() {
         std::string l = calib_.line();
         if (l == calib_line_) return;
@@ -397,6 +440,54 @@ private:
     int fails_in_row_ = 0;                                // GLMNEXT-83 breaker
     uint64_t last_need_ = 0, last_cap_ = 0;
     uint64_t cancels_ = 0, min_free_call_ = 0;            // W229
+    Print on_broken_;                                     // set_on_broken (the serve: the quarantine exit)
+    QuarantineExit on_quarantine_ = nullptr;              // set_on_quarantine (the serve: the fixed-text exit)
 };
+
+/// The serve's end after a fast prefill call without a drain proof (Engine::fast_quarantined).  The DLL's workers or
+/// streams may still use the engine's memory, the expert arena's blobs and the request's buffers, so the process
+/// must not run its usual teardown: message (the request's error, nullptr: none) becomes the ERR line the request loop
+/// would print (CR / LF as spaces), stdout and stderr are flushed, and the exit code is returned - the serve then calls
+/// std::_Exit with it at once: no destructor runs (neither ~Engine nor ~ExpertArena, no request buffer freed) and the
+/// OS takes everything back; the launcher sees the ERR and the exit as it sees an engine that died in a fast prefill.
+/// Not quarantined: 0, nothing written (the caller goes on: a broken call throws as before).  No allocation.
+inline constexpr int kServeQuarantineExitCode = 3;
+inline int fast_quarantine_exit_code(bool quarantined, const std::string* message, std::FILE* out, std::FILE* err) {
+    if (!quarantined) return 0;
+    if (message && out) {
+        std::fputs("ERR ", out);
+        for (char c : *message) std::fputc(c == '\n' || c == '\r' ? ' ' : c, out);
+        std::fputc('\n', out);
+    }
+    if (out) std::fflush(out);
+    if (err) {
+        std::fputs("seidan-serve: fast prefill ended without a drain proof; exiting without the engine teardown\n", err);
+        std::fflush(err);
+    }
+    return kServeQuarantineExitCode;
+}
+
+/// The fixed-text form, for the paths where even the message may not exist (an exception in flight, std::bad_alloc
+/// included): with_err writes "ERR fast prefill: quarantined (no drain proof)" (the request's answer), then the same
+/// stderr line and flushes.  Only fputs / fflush on fixed strings: no allocation, no exception.  Not quarantined: 0,
+/// nothing written.  The text starts with "fast prefill", as the launcher's two ERR checks expect (an engine that can
+/// no longer serve, and one the fast prefill made so): the same answer as the usual quarantine ERR.
+inline constexpr const char* kServeQuarantineErrLine = "ERR fast prefill: quarantined (no drain proof)\n";
+inline int fast_quarantine_exit_fixed(bool quarantined, bool with_err, std::FILE* out, std::FILE* err) noexcept {
+    if (!quarantined) return 0;
+    if (with_err && out) std::fputs(kServeQuarantineErrLine, out);
+    if (out) std::fflush(out);
+    if (err) {
+        std::fputs("seidan-serve: fast prefill ended without a drain proof; exiting without the engine teardown\n", err);
+        std::fflush(err);
+    }
+    return kServeQuarantineExitCode;
+}
+/// The serve's end on those paths: the fixed text on stdout / stderr, then std::_Exit (no destructor, no allocation).
+[[noreturn]] inline void fast_quarantine_exit_now(bool with_err) noexcept {
+    std::_Exit(fast_quarantine_exit_fixed(true, with_err, stdout, stderr));
+}
+/// FastPromptDriver::set_on_quarantine's argument in the serve (a request is being answered: the ERR line).
+[[noreturn]] inline void fast_quarantine_exit_fixed_err() noexcept { fast_quarantine_exit_now(true); }
 
 }  // namespace strata::glm::serve

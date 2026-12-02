@@ -945,10 +945,11 @@ public:
     ///       * SEIDAN_FASTPF_FORCE_CHUNK_IQ=16|8 (or explicit force_chunk_iq): forces chunk_iq_c16 or chunk_iq_c8
     ///         when allow_chunk_iq is true (refuses with chunk_iq_unsupported otherwise).
     ///       * Auto (default):
-    ///         - With kv_in_place == false: first-fit <= max_passes across Tier 0 -> Tier 1 -> Tier 2 (legacy order).
-    ///         - With kv_in_place == true: Tier 0 (v2_default) immediately when it reaches min_passes (32GB stays Tier 0);
-    ///           otherwise fewest passes among fitting tiers <= max_passes (tie-breaking in tier order, so 24GB 128K
-    ///           picks 2-pass chunk_iq_c16 and 16GB 128K picks 4-pass chunk_iq_c16/c8).
+    ///         - With neither chunk_iq nor kv_in_place allowed: first-fit <= max_passes across Tier 0 -> Tier 1
+    ///           (legacy order).
+    ///         - With chunk_iq or kv_in_place allowed: Tier 0 (v2_default) immediately when it reaches min_passes (32GB
+    ///           stays Tier 0); otherwise fewest passes among fitting tiers <= max_passes, ties broken in tier order
+    ///           (so 24GB Q2 100K picks 2-pass chunk_iq_c8 over 3-pass chunk_iq_c16, and 16GB 16K keeps 1-pass c16).
     ///         - If all fitting tiers exceed max_passes, returns the fitting tier with the fewest passes.
     PlanResult plan_tiered(int64_t tokens, uint64_t lend_cap_bytes, bool allow_chunk_iq, int max_passes = 8,
                            int force_chunk_iq = -2, bool allow_kv_in_place = false,

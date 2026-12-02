@@ -19,6 +19,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
 #include <functional>
 #include <mutex>
@@ -122,6 +123,10 @@ inline bool fast_dll_open(const FastDllLoader& L, const std::string& path, const
     a.kv_in_place_caps_fn = fast_dll_symbol<FastKvInPlaceCapsFn>(L, m, kFastSymKvInPlaceCaps);  // optional
     a.has_kv_in_place_caps_export = (a.kv_in_place_caps_fn != nullptr);
     a.kv_in_place_caps = (a.kv_in_place && a.kv_in_place_caps_fn != nullptr) ? a.kv_in_place_caps_fn() : 0u;
+    // prefix DLL v3.3 (optional, never required): resolved here, asked only after the required exports passed below
+    a.get_abi_v33 = fast_dll_symbol<FastGetAbiV33Fn>(L, m, kFastSymGetAbiV33);
+    a.bind_weights_v33 = fast_dll_symbol<FastBindWeightsV33Fn>(L, m, kFastSymBindWeightsV33);
+    a.run_borrowed_v33 = fast_dll_symbol<FastRunBorrowedV33Fn>(L, m, kFastSymRunV33);
     if (!a.has_v1()) {
         std::string missing;
         auto need = [&missing](bool have, const char* name) { if (!have) missing += std::string(missing.empty() ? "" : ", ") + name; };
@@ -138,6 +143,10 @@ inline bool fast_dll_open(const FastDllLoader& L, const std::string& path, const
               path + " has " + (a.run_borrowed_v2 ? "only the run" : a.lease_guard_v2 ? "only the guard" : "neither");
         return fail(FastDllOpenCode::ExportsV2);
     }
+    // the version word last, once every required export is there, and only with the v2 pair and the v3.3 run; a
+    // version the engine does not accept leaves every v3.3 feature off (the entries above are used as before)
+    a.abi_v33 = (a.has_v2() && a.get_abi_v33 && a.run_borrowed_v33) ? a.get_abi_v33() : 0u;
+    a.v33_features = fast_abi_v33_features(a.abi_v33);
     out = a;
     return true;
 }
@@ -162,6 +171,49 @@ inline const char* fast_dll_kv_in_place_export(const FastPrefillApi& a) { return
 /// Returns the probed kv_in_place capability bitmask when the optional caps export is present and kv_in_place is active, else 0.
 inline uint32_t fast_dll_kv_in_place_caps(const FastPrefillApi& a) noexcept {
     return (a.has_kv_in_place() && a.has_kv_in_place_caps_export) ? a.kv_in_place_caps : 0u;
+}
+
+/// The open line's capability keys after dll_thread=1, written into out (the engine's char[kFastOpenKeysCap]):
+/// " chunk_iq=.. kv_in_place=.." only when the DLL has either (an old DLL's line stays as it was), else "".  A fixed
+/// buffer and snprintf, as the line was always formatted: no allocation on the open path.
+inline constexpr size_t kFastOpenKeysCap = 64;
+inline const char* fast_open_cap_keys(const FastPrefillApi& a, char* out, size_t cap) noexcept {
+    if (!out || cap == 0) return "";
+    out[0] = '\0';
+    if (a.has_chunk_iq() || a.has_kv_in_place())
+        (void) std::snprintf(out, cap, " chunk_iq=%s kv_in_place=%s", fast_dll_chunk_iq_export(a),
+                             fast_dll_kv_in_place_export(a));
+    return out;
+}
+
+/// The open line's tail after dll=<path>, written into out (char[kFastOpenKeysCap]): " kv_in_place_caps=0x.." when the
+/// caps export is present and kv_in_place is usable, then " kv_in_place_quant=<mode>" when kv_in_place is active for a
+/// quantized KV cache; "" otherwise.  The same fixed buffer and the same snprintf steps as before (no allocation).
+inline const char* fast_open_tail_keys(const FastPrefillApi& a, bool kv_in_place_active, int kvq_mode, char* out,
+                                       size_t cap) noexcept {
+    if (!out || cap == 0) return "";
+    out[0] = '\0';
+    size_t len = 0;
+    if (a.has_kv_in_place_caps_export && a.has_kv_in_place()) {
+        const int n = std::snprintf(out + len, cap - len, " kv_in_place_caps=0x%x", a.kv_in_place_caps);
+        if (n > 0 && size_t(n) < cap - len) len += size_t(n);
+    }
+    if (kv_in_place_active && kvq_mode != 0) (void) std::snprintf(out + len, cap - len, " kv_in_place_quant=%d", kvq_mode);
+    return out;
+}
+
+/// The v3.3 line printed after the open line, only when the DLL has v3.3 or the v3.3 request is not 0 (otherwise
+/// nothing is printed), written into out (char[kFastOpenV33LineCap]): the version word, the usable / requested /
+/// effective feature bits, why WEIGHTS is off ("on" when it is on) and the IQ ring's slot count (0 when IQ_RING is off).
+inline constexpr size_t kFastOpenV33LineCap = 256;
+inline const char* fast_open_v33_line(const FastPrefillApi& a, uint32_t requested, uint32_t effective,
+                                      const char* weights_off, int slots, char* out, size_t cap) noexcept {
+    if (!out || cap == 0) return "";
+    (void) std::snprintf(out, cap,
+                         "INFO fast_prefill_v33 abi=0x%016llx usable=0x%x requested=0x%x flags=0x%x weights=%s slots=%d",
+                         (unsigned long long) a.abi_v33, a.v33_usable(), requested, effective,
+                         (!weights_off || !*weights_off) ? "on" : weights_off, slots);
+    return out;
 }
 
 /// "1" both v2 exports, "0" none, "partial" one of them (reported, used only by api 2 which refuses it).

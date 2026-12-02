@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "strata/glm/fast_prefill_types.hpp"
+#include "strata/glm/fast_weight_table.hpp"
 #include "strata/glm/fast_prefill_plan.hpp"
 #include "strata/glm/fast_prefill_convert.hpp"
 #include "strata/glm/prefix_image.hpp"
@@ -71,6 +72,30 @@ inline FastPrefillPassPlan fast_pass_plan_from(const fastpf::PlanResult& r, int 
                  : e.find("model table") != std::string::npos ? "plan_no_table" : "plan_refused";
     }
     return p;
+}
+
+/// prefix DLL v3.3 WEIGHTS: a ModelTable's provenance - the digests of the metadata it was built from (the three hex
+/// sha256 it keeps) and its row for a tensor (name, type, shape, offset, bytes, shard name and the path it resolved).
+inline bool fast_table_digests(const fastpf::ModelTable& m, FastPackDigests& out) noexcept {
+    return fast_pack_digests_from_hex(m.sha256_model_json, m.sha256_tensors_tsv, m.sha256_experts_tsv, out);
+}
+inline FastTensorOrigin fast_table_row(const fastpf::ModelTable& m, const std::string& name) {
+    FastTensorOrigin o;
+    for (const fastpf::Tensor& t : m.tensors) {
+        if (t.name != name) continue;
+        if (t.type < 0 || t.offset < 0 || t.bytes < 0) return o;
+        for (int d = 0; d < 4; ++d)
+            if (t.ne[d] < 0) return o;
+        o.found = true;
+        o.ggml_type = uint32_t(t.type);
+        for (int d = 0; d < 4; ++d) o.ne[d] = uint64_t(t.ne[d]);
+        o.shard_name = t.shard;
+        o.shard_path = t.path;
+        o.offset = uint64_t(t.offset);
+        o.bytes = uint64_t(t.bytes);
+        return o;
+    }
+    return o;
 }
 
 class FastPlannerC2 final : public FastPrefillPlanner {
@@ -148,6 +173,13 @@ public:
         }
         return writer_.write_program(path, r, err);
     }
+    /// The table write_program's T rows come from (read once at open): its metadata digests and rows.
+    bool table_digests(FastPackDigests& out) const override {
+        return writer_.ready() && fast_table_digests(writer_.table(), out);
+    }
+    FastTensorOrigin table_row(const std::string& name) const override {
+        return writer_.ready() ? fast_table_row(writer_.table(), name) : FastTensorOrigin{};
+    }
 
 private:
     fastpf::ProgramWriter writer_;
@@ -179,8 +211,11 @@ public:
             if (!collector_.error().empty() && err.find(collector_.error()) == std::string::npos) err += " (" + collector_.error() + ")";
             return false;
         }
+        // a kv_in_place image carries the mode the engine sent to the DLL (import_prefix's 3-way check)
+        if (kv_quant_ >= 0 && image.get("kv_in_place") == "1") image.set(kFastKvInPlaceQuantMeta, std::to_string(kv_quant_));
         return true;
     }
+    void set_kv_in_place_quant(int mode) noexcept override { kv_quant_ = (mode >= 0 && mode <= 2) ? mode : -1; }
     const std::string& error() const { return collector_.error(); }
     /// W239 Part 3: EmitCollector::receive refuses any chunk with an Inf / NaN (F32, F16; BF16 before widening) and the
     /// raw tail comes from received rows only, so a finished image holds finite values only.
@@ -189,6 +224,7 @@ public:
 private:
     const int32_t* ids_;
     int n_;
+    int kv_quant_ = -1;                                   // set_kv_in_place_quant (-1: not told, no tag)
     fastpf::EmitCollector collector_;
 };
 

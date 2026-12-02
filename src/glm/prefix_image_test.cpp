@@ -6,12 +6,16 @@
 // 2. the incremental SHA-256 equals rank_sha256 at the block-boundary lengths;
 // 3. the reader rejects every structural corruption the Python reader rejects;
 // 4. prefix_image_check_layout: exact array set, dtype / shape, finiteness, mpos / raw tail meta, NextN rules, capacity.
+// 6. native KV / dtype item sizes (u8 1, unknown 0 refused by put), the file writer / reader refuse
+//    u8 (no file created), prefix_image_classify (exclusive, fail closed), the native q8 / q4 layout table, row checks
+//    (q8 code 0x80 only in [0,512), scale Inf / NaN, also with check_finite = false), duplicate names, short payloads.
 #include "strata/glm/prefix_image.hpp"
 #include "strata/glm/rank_snapshot.hpp"
 
 #include <chrono>
 #include <cstdio>
 #include <random>
+#include <stdexcept>
 
 using namespace strata::glm;
 
@@ -21,6 +25,7 @@ void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) ++failures;
 }
+void check(bool ok, const std::string& what) { check(ok, what.c_str()); }
 // test_p0_prefix.py TinyFormat.test_tiny_vector (tiny_vector.sha256 in that directory)
 const char* kTinySha256 = "1bd07283240ad635f5568ad2bd5eb52f0f9d77050091ba0803f3a2a62b54ee02";
 
@@ -76,6 +81,44 @@ PrefixImage model_image(int64_t n, bool nextn, const PrefixLayout& l) {
     if (nextn) m.put("hprev", "f32", {l.embd});
     m.put("logits", "f32", {l.vocab});
     return m;
+}
+// a native q8 / q4 image of the small layout (latent rows: real kvq rows of 512 values, row_bytes(mode) each)
+PrefixImage native_image(int64_t n, bool nextn, const PrefixLayout& l, int mode) {
+    PrefixImage m = model_image(n, nextn, l);
+    const int64_t rb = kvq::row_bytes(mode);
+    std::mt19937 rng(uint32_t(n * 7 + mode));
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x(kvq::kWidth);
+    for (auto& a : m.arrays) {
+        if (!prefix_detail::is_latent_name(a.name)) continue;
+        a.dtype = "u8";
+        a.shape = {n, rb};
+        a.data.resize(size_t(n) * size_t(rb));
+        for (int64_t r = 0; r < n; ++r) {
+            for (auto& v : x) v = nd(rng);
+            kvq::quantize_row(x.data(), a.data.data() + size_t(r) * size_t(rb), mode);
+        }
+    }
+    m.meta.emplace_back("kv_cache_quant", kvq::name(mode));
+    m.meta.emplace_back("latent_row_bytes", std::to_string(rb));
+    m.meta.emplace_back("latent_format", kvq::latent_format(mode));
+    return m;
+}
+PrefixLayout native_layout(bool nextn, int mode) {
+    PrefixLayout l = small_layout(nextn);
+    l.kv_quant = mode;
+    l.latent_row_bytes = kvq::row_bytes(mode);
+    return l;
+}
+// a .p0img file by hand: magic, header, padding to 4096, payload (for a header the writer would never produce)
+std::vector<uint8_t> raw_file(const std::string& header, const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> b(kPrefixMagic, kPrefixMagic + 8);
+    const uint64_t h = header.size();
+    for (int i = 0; i < 8; ++i) b.push_back(uint8_t(h >> (8 * i)));
+    b.insert(b.end(), header.begin(), header.end());
+    while (b.size() % 4096) b.push_back(0);
+    b.insert(b.end(), payload.begin(), payload.end());
+    return b;
 }
 }  // namespace
 
@@ -298,6 +341,208 @@ int main(int argc, char** argv) {
 #else
         std::printf("note W239 M4 timing not judged (not a Release build)\n");
 #endif
+    }
+
+    // 6. native KV dtype item sizes, put refuses an unknown dtype, the file side refuses u8
+    {
+        PrefixArray a;
+        a.dtype = "f32"; const bool f32 = a.item() == 4;
+        a.dtype = "f16"; const bool f16v = a.item() == 2;
+        a.dtype = "u8"; const bool u8 = a.item() == 1;
+        bool unknown = true;
+        for (const char* d : {"bf16", "i32", "f64", "", "U8", "u16"}) { a.dtype = d; unknown = unknown && a.item() == 0; }
+        check(f32 && f16v && u8 && unknown, "item(): f32 4, f16 2, u8 1, unknown 0");
+        PrefixImage im;
+        bool threw = false;
+        try { im.put("x", "bf16", {4}); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw && im.arrays.empty(), "put(unknown dtype) throws, no array added");
+        auto& u = im.put("mla/3/latent", "u8", {3, 544});
+        check(u.data.size() == 3 * 544, "put(u8 [3,544]) = 1632 bytes");
+        PrefixImage nat = native_image(13, true, native_layout(true, kvq::kQ8), kvq::kQ8);
+        const std::string np = path("native");
+        err.clear();
+        const bool wrote = prefix_image_write(np, nat, err);
+        std::FILE* probe = prefix_detail::open_file(np, "rb");
+        const bool exists = probe != nullptr;
+        if (probe) std::fclose(probe);
+        check(!wrote && !exists && err.find("u8") != std::string::npos,
+              "prefix_image_write refuses a native (u8) image before creating the file: " + err);
+        // the reader: a correct u8 record (bytes = elements, a real sha256) is refused by the dtype allow list
+        std::vector<uint8_t> payload(8, 1);
+        const std::string hdr = std::string("schema ") + kPrefixSchema + "\narray x u8 8 0 8 " +
+                                prefix_sha256(payload.data(), payload.size()) + "\n";
+        const std::string rp = path("u8read");
+        PrefixImage got;
+        err.clear();
+        check(spit(rp, raw_file(hdr, payload)) && !prefix_image_read(rp, got, err) && err.find("dtype") != std::string::npos &&
+              got.arrays.empty(), "prefix_image_read refuses a u8 array record: " + err);
+        // control: the same hand-made file with f16 of 4 elements reads (the helper itself is right)
+        const std::string hdr16 = std::string("schema ") + kPrefixSchema + "\narray x f16 4 0 8 " +
+                                  prefix_sha256(payload.data(), payload.size()) + "\n";
+        const std::string rp16 = path("f16read");
+        check(spit(rp16, raw_file(hdr16, payload)) && prefix_image_read(rp16, got, err) && got.arrays.size() == 1,
+              "control: the same hand-made file as f16 reads");
+    }
+    // 6. native KV classify (exclusive, fail closed)
+    {
+        const auto l8 = native_layout(true, kvq::kQ8);
+        PrefixImage base = native_image(13, true, l8, kvq::kQ8);
+        PrefixImageFormatInfo fi;
+        check(prefix_image_classify(base, fi, err) && fi.format == PrefixImageFormat::NativeQ8 && fi.kv_quant == 1 &&
+              fi.latent_row_bytes == 544, "classify: native q8");
+        check(prefix_image_classify(good, fi, err) && fi.format == PrefixImageFormat::F16 && fi.latent_row_bytes == 1024,
+              "classify: F16 (no reserved key)");
+        { auto m = good; m.set("kv_in_place", "1");
+          check(prefix_image_classify(m, fi, err) && fi.format == PrefixImageFormat::KvInPlace, "classify: kv_in_place 1"); }
+        auto refused = [&](PrefixImage m, const std::string& label) {
+            err.clear();
+            PrefixImageFormatInfo f2;
+            const bool c = !prefix_image_classify(m, f2, err);
+            bool ig = false;
+            std::string e2;
+            const bool l = prefix_image_check_layout(m, l8, 64, &ig, e2) < 0 && prefix_image_check_layout(m, l8, 64, &ig, e2, false) < 0;
+            check(c && l && !err.empty(), "classify refuses " + label + ": " + err);
+        };
+        const char* keys[3] = {"kv_cache_quant", "latent_row_bytes", "latent_format"};
+        for (int mask = 1; mask < 7; ++mask) {        // every proper non-empty subset of the three native keys
+            PrefixImage m = base;
+            for (int k = 0; k < 3; ++k)
+                if (!(mask & (1 << k)))
+                    m.meta.erase(std::remove_if(m.meta.begin(), m.meta.end(), [&](const auto& kv) { return kv.first == keys[k]; }), m.meta.end());
+            refused(m, "partial native keys mask " + std::to_string(mask));
+        }
+        for (const char* k : {"kv_cache_quant", "latent_row_bytes", "latent_format"}) {
+            PrefixImage m = base;
+            m.meta.emplace_back(k, m.get(k));        // the same value twice is still a duplicate
+            refused(m, std::string("duplicate ") + k);
+        }
+        { PrefixImage m = good; m.meta.emplace_back("kv_in_place", "1"); m.meta.emplace_back("kv_in_place", "1"); refused(m, "duplicate kv_in_place"); }
+        for (const char* v : {"0", "2", "", "true"}) { PrefixImage m = good; m.set("kv_in_place", v); refused(m, std::string("kv_in_place '") + v + "'"); }
+        { PrefixImage m = base; m.set("kv_in_place", "1"); refused(m, "native + kv_in_place 1"); }
+        { PrefixImage m = base; m.set("kv_in_place", "0"); refused(m, "native + kv_in_place 0"); }
+        for (const char* v : {"fp16", "q5", "Q8", ""}) { PrefixImage m = base; m.set("kv_cache_quant", v); refused(m, std::string("kv_cache_quant '") + v + "'"); }
+        for (const char* v : {"545", "288", "0544", "1024", ""}) { PrefixImage m = base; m.set("latent_row_bytes", v); refused(m, std::string("q8 latent_row_bytes '") + v + "'"); }
+        for (const char* v : {"kvq-g32-f16scale-v2", "", "kvq"}) { PrefixImage m = base; m.set("latent_format", v); refused(m, std::string("latent_format '") + v + "'"); }
+        // a NUL byte inside a value: the whole std::string is compared, never its c_str() prefix
+        const std::string nul(1, char(0));
+        for (const std::string v : {"q8" + nul + "x", "q8" + nul, "q4" + nul + "x"}) {
+            PrefixImage m = base;
+            m.set("kv_cache_quant", v);
+            refused(m, "kv_cache_quant with an embedded NUL (" + std::to_string(v.size()) + " bytes)");
+        }
+        { PrefixImage m = native_image(13, true, native_layout(true, kvq::kQ4), kvq::kQ4); m.set("kv_cache_quant", "q4" + nul + "x");
+          refused(m, "q4 image, kv_cache_quant q4 + NUL + x"); }
+        { PrefixImage m = base; m.set("latent_row_bytes", "544" + nul + "1"); refused(m, "latent_row_bytes with an embedded NUL"); }
+        { PrefixImage m = base; m.set("latent_format", std::string(kvq::latent_format(kvq::kQ8)) + nul + "v2"); refused(m, "latent_format with an embedded NUL"); }
+        { PrefixImage m = good; m.set("kv_in_place", "1" + nul + "0"); refused(m, "kv_in_place with an embedded NUL"); }
+    }
+    // 6. native KV the native layout table and the row checks
+    {
+        const auto l16 = small_layout(true), l8 = native_layout(true, kvq::kQ8), l4 = native_layout(true, kvq::kQ4);
+        const PrefixImage q8 = native_image(13, true, l8, kvq::kQ8), q4 = native_image(13, true, l4, kvq::kQ4);
+        auto n_of = [&](const PrefixImage& m, const PrefixLayout& l, bool cf = true) { std::string e; bool ig = false; return prefix_image_check_layout(m, l, 64, &ig, e, cf); };
+        check(n_of(good, l16) == 13 && n_of(good, l8) == 13 && n_of(good, l4) == 13, "table: F16 image accepted by fp16 / q8 / q4 engines (re-quantize)");
+        check(n_of(q8, l8) == 13 && n_of(q8, l8, false) == 13, "table: native q8 -> q8 engine accepted (check_finite true / false)");
+        check(n_of(q4, l4) == 13 && n_of(q4, l4, false) == 13, "table: native q4 -> q4 engine accepted");
+        err.clear(); bool ig = false;
+        check(prefix_image_check_layout(q8, l16, 64, &ig, err) < 0 && err.find("does not match") != std::string::npos,
+              "table: native q8 -> fp16 engine refused: " + err);
+        check(n_of(q8, l4) < 0 && n_of(q4, l8) < 0 && n_of(q4, l16) < 0, "table: native q8 -> q4, q4 -> q8, q4 -> fp16 refused");
+        { auto lw = l8; lw.latent_row_bytes = 288; check(n_of(q8, lw) < 0, "table: engine row bytes differ -> refused"); }
+        { PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent")); a->shape = {13, 288}; a->data.resize(13 * 288);
+          check(n_of(m, l8) < 0, "shape [n,288] in a q8 image refused"); }
+        { PrefixImage m = q4; auto* a = const_cast<PrefixArray*>(m.find("mla/45/latent")); a->shape = {13, 544}; a->data.resize(13 * 544);
+          check(n_of(m, l4) < 0, "shape [n,544] in a q4 image refused"); }
+        { PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent")); a->dtype = "f16"; a->shape = {13, 272};
+          check(n_of(m, l8) < 0, "f16 latent in a q8-tagged image refused"); }
+        { PrefixImage m = good; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent")); a->dtype = "u8"; a->shape = {13, 16};
+          check(n_of(m, l16) < 0 && n_of(m, l8) < 0, "untagged u8 latent refused"); }
+        { PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent")); a->dtype = "bf16";
+          check(n_of(m, l8) < 0 && n_of(m, l8, false) < 0, "unknown latent dtype refused"); }
+        { const auto l8off = native_layout(false, kvq::kQ8); bool ign = false; std::string e;
+          check(prefix_image_check_layout(q8, l8off, 64, &ign, e) == 13 && ign, "native + NextN image into an engine without NextN: ignored"); }
+        { const auto l8off = native_layout(false, kvq::kQ8); PrefixImage m = native_image(13, false, l8off, kvq::kQ8);
+          check(n_of(m, l8) < 0, "native without NextN into an engine with NextN refused"); }
+        for (bool cf : {true, false}) {
+            const std::string tag = cf ? " (check_finite=true)" : " (check_finite=false)";
+            { PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("mla/45/latent")); a->data[544 * 5 + 17] = 0x80;
+              check(n_of(m, l8, cf) < 0, "q8 code 0x80 (-128) refused" + tag); }
+            { PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent"));
+              a->data[544 * 2 + 512] = 0x80; a->data[544 * 2 + 513] = 0x00;   // scale 0x0080: finite (subnormal); 0x80 outside the codes
+              check(n_of(m, l8, cf) == 13, "q8 0x80 in the scale bytes (not a code) accepted" + tag); }
+            for (uint16_t nonfinite : {uint16_t(0x7C00), uint16_t(0xFC00), uint16_t(0x7E00), uint16_t(0x7C01)}) {
+                PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent"));
+                std::memcpy(a->data.data() + 544 * 12 + 512 + 2 * 15, &nonfinite, 2);
+                PrefixImage m4 = q4; auto* b = const_cast<PrefixArray*>(m4.find("mla/45/latent"));
+                std::memcpy(b->data.data() + 288 * 0 + 256 + 2 * 0, &nonfinite, 2);
+                check(n_of(m, l8, cf) < 0 && n_of(m4, l4, cf) < 0, "scale Inf / NaN refused (q8 / q4)" + tag);
+            }
+            { PrefixImage m = q4; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent"));
+              const uint16_t neg = kvq::float_to_half(-0.25f); std::memcpy(a->data.data() + 288 * 3 + 256 + 2 * 4, &neg, 2);
+              std::memset(a->data.data() + 288 * 4, 0xFF, 256); std::memset(a->data.data() + 288 * 5, 0x88, 256);
+              check(n_of(m, l4, cf) == 13, "q4 negative scale and any nibble accepted" + tag); }
+            { PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent")); a->data.pop_back();
+              err.clear(); bool ign = false;
+              check(prefix_image_check_layout(m, l8, 64, &ign, err, cf) < 0 && err.find("bytes of") != std::string::npos,
+                    "short native payload refused before any row is read" + tag); }
+            { PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent")); a->data.push_back(0);
+              check(n_of(m, l8, cf) < 0, "long native payload refused" + tag); }
+            {   // a duplicated name must not stand in for a missing array (F16 and native)
+                for (int which = 0; which < 2; ++which) {
+                    PrefixImage m = which ? q8 : good;
+                    const PrefixLayout& lw = which ? l8 : l16;
+                    auto it = std::find_if(m.arrays.begin(), m.arrays.end(), [](const PrefixArray& a) { return a.name == "mla/3/pooled"; });
+                    m.arrays.erase(it);
+                    m.arrays.push_back(*m.find("mla/3/raw_key"));
+                    err.clear(); bool ign = false;
+                    check(prefix_image_check_layout(m, lw, 64, &ign, err, cf) < 0 && err.find("duplicate") != std::string::npos,
+                          std::string("duplicate array fills a missing one -> refused (") + (which ? "native" : "f16") + ")" + tag);
+                }
+            }
+        }
+        { PrefixImage m = q8; m.set("kv_in_place", "1"); bool ign = false; std::string e;
+          check(prefix_image_check_layout(m, l8, 64, &ign, e) < 0, "native + kv_in_place refused by check_layout"); }
+        // the storage check (PrefixCache::put / commit): the same refusals without the model geometry
+        PrefixImageFormatInfo fi;
+        { std::string e; check(prefix_image_classify(q8, fi, e) && prefix_image_storage_ok(q8, fi, e), "storage_ok: native q8"); }
+        { std::string e; check(prefix_image_classify(good, fi, e) && prefix_image_storage_ok(good, fi, e), "storage_ok: F16"); }
+        { PrefixImage m = good; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent")); a->dtype = "u8"; a->shape = {13, 16};
+          std::string e; check(prefix_image_classify(m, fi, e) && !prefix_image_storage_ok(m, fi, e), "storage_ok: untagged u8 refused"); }
+        { PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent")); a->shape = {13, 288}; a->data.resize(13 * 288);
+          std::string e; check(prefix_image_classify(m, fi, e) && !prefix_image_storage_ok(m, fi, e), "storage_ok: q8 tag with 288 stride refused"); }
+        { PrefixImage m = q8; m.arrays.push_back(*m.find("hprev"));
+          std::string e; check(prefix_image_classify(m, fi, e) && !prefix_image_storage_ok(m, fi, e), "storage_ok: duplicate array refused"); }
+        { PrefixImage m = q8; for (auto& a : m.arrays) if (prefix_detail::is_latent_name(a.name)) { a.dtype = "f16"; a.shape = {13, 272}; }
+          std::string e; check(prefix_image_classify(m, fi, e) && !prefix_image_storage_ok(m, fi, e), "storage_ok: q8 tag with f16 latents refused"); }
+        {   // byte counts that wrap size_t, negative dimensions, a native latent of 0 rows: refused; a 0-row pooled is kept
+            auto refused_storage = [&](PrefixImage m, const std::string& label) {
+                std::string e;
+                const bool c = prefix_image_classify(m, fi, e);
+                const bool refused = c && !prefix_image_storage_ok(m, fi, e) && !e.empty();
+                check(refused, "storage_ok refuses " + label + ": " + e);
+            };
+            { PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent")); a->shape = {int64_t(1) << 59, 544}; a->data.clear();
+              refused_storage(m, "native latent [2^59, 544] (wraps to 0 bytes)"); }
+            { PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("hprev")); a->shape = {int64_t(1) << 62}; a->data.clear();
+              refused_storage(m, "f32 [2^62] (wraps to 0 bytes)"); }
+            { PrefixImage m = good; auto* a = const_cast<PrefixArray*>(m.find("hprev")); a->shape = {int64_t(1) << 61, 4}; a->data.clear();
+              refused_storage(m, "F16 image f32 [2^61, 4] (wraps to 0 bytes)"); }
+            { PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent")); a->shape = {-13, 544};
+              refused_storage(m, "native latent [-13, 544]"); }
+            { PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("hprev")); const int64_t h = a->shape[0];
+              a->shape = {-1, -h}; refused_storage(m, "f32 [-1, -hprev] (the same byte count after the wrap)"); }
+            { PrefixImage m = q8; auto* a = const_cast<PrefixArray*>(m.find("mla/3/latent")); a->shape = {0, 544}; a->data.clear();
+              refused_storage(m, "native latent [0, 544]"); }
+            { PrefixImage m = q8; m.put("extra/pooled", "f16", {0, 128});
+              std::string e; check(prefix_image_classify(m, fi, e) && prefix_image_storage_ok(m, fi, e), "storage_ok: a 0-row f16 array is accepted"); }
+            { PrefixImage m = native_image(3, true, native_layout(true, kvq::kQ8), kvq::kQ8);
+              bool zero_pooled = false;
+              for (const auto& a : m.arrays) if (a.name.size() > 7 && a.name.compare(a.name.size() - 7, 7, "/pooled") == 0 && a.shape[0] == 0) zero_pooled = true;
+              std::string e; check(zero_pooled && prefix_image_classify(m, fi, e) && prefix_image_storage_ok(m, fi, e),
+                                   "storage_ok: a short native image (n = 3, 0-row pooled) is accepted"); }
+        }
+        check(prefix_detail::is_latent_name("mla/45/latent") && !prefix_detail::is_latent_name("mla//latent") &&
+              !prefix_detail::is_latent_name("mla/x/latent") && !prefix_detail::is_latent_name("kda/3/latent"), "is_latent_name");
     }
 
     std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);

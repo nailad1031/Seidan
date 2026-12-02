@@ -55,6 +55,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+from serve.vram_guard import KDA_GRAPH_ALIASES, KDA_GRAPH_KEY, vram_headroom_low  # noqa: E402
 from serve.frontend import (ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
                             images_of, openai_to_messages)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
@@ -397,7 +398,9 @@ def _build_fast_prefill_subobject(last: dict) -> dict | None:
     est_raw = req_fp.get("est_s") if "est_s" in req_fp else route_fp.get("est_s")
     est_v = _finite_float(est_raw)
     fbc_v = _finite_float(req_fp.get("free_before_call"))
+    headroom_reason = fp.get("vram_headroom_reason")
     return {
+        **({"vram_headroom_low": True, "vram_headroom_reason": headroom_reason} if headroom_reason else {}),
         "route": route,
         "fallback": fallback,
         "passes": _valid_int(req_fp.get("passes")),
@@ -1585,7 +1588,10 @@ class StrataEngine:
         print(smsg, flush=True)
         self._log_line(smsg)
         if len(strikes) >= limit:
-            return self._activate_safe_mode(kind, now=now)
+            degraded = self._activate_safe_mode(kind, now=now)
+            if degraded:                                 # the one degraded restart may pass the cap (_self_exit_gate)
+                self._degraded_restart_pending = True
+            return degraded
         self._refresh_safe_mode_state(now=now)
         return False
 
@@ -1621,6 +1627,7 @@ class StrataEngine:
         """W206 (d, N1): an ERR saying the engine can no longer serve (broken survives reset(): every later request
         would end with ERR while the process lives) ends the process now, so the next request starts it again through
         the existing restart path (keep-alives, W138 cool-down).  Off with engine_restart_on_unusable false."""
+        self._last_err = text                            # _self_exit_gate: what the engine said before it ended itself
         if not getattr(self, "restart_on_unusable", True) or not _ENGINE_UNUSABLE.search(text):
             return False
         # W179 (W177 F1): at most unusable_restart_max of these restarts in unusable_restart_window_s; past that the
@@ -1690,6 +1697,8 @@ class StrataEngine:
             self._fast["route"] = _fast_fields(line, _FAST_ROUTE_KEYS)
         elif line.startswith("INFO fast_prefill_request "):
             self._fast["request"] = _fast_fields(line, _FAST_REQUEST_KEYS)
+            if reason := vram_headroom_low(line):
+                self._fast["vram_headroom_reason"] = reason
         else:
             return
         self._log_line(line)
@@ -1720,14 +1729,72 @@ class StrataEngine:
             return None
 
     RESTART_TRIES, RESTART_COOLDOWN_S = 3, 300.0     # W138: failed starts in a row before the cooldown, its length
+    SELF_EXIT_CODE = 3        # the engine ended itself: a fast prefill call without a drain proof (ERR, then exit 3)
+    _degraded_restart_pending = False
+
+    def _self_exit_code(self):
+        """The old process's exit code when it has ended (it is waited for briefly once its output closed), else None."""
+        proc = getattr(self, "proc", None)
+        if proc is None:
+            return None
+        try:
+            code = proc.poll()
+            if code is None and getattr(self, "ended", False):
+                code = proc.wait(timeout=5)
+            return code
+        except Exception:                                # noqa: BLE001 - not known: not a self-exit
+            return None
+
+    def _self_exit_gate(self, *, count: bool = True):
+        """An engine that ended itself with exit code 3 (a fast prefill call without a drain proof: it printed its ERR
+        and left without its teardown) is an engine that can no longer serve: with engine_restart_on_unusable false,
+        or after unusable_restart_max of these restarts in unusable_restart_window_s, it is not started again
+        automatically - the same answer as a live unusable engine past the cap (Unload and Load it; EngineUnusable, a
+        503).  An exit whose ERR already started this restart through _note_err (self.unusable) is not counted twice,
+        an already-counted dead process is not counted again if a start attempt failed before replacing self.proc,
+        and the one degraded restart of fast_prefill_safe_mode passes the cap (as in _note_err).  Any other exit code:
+        nothing (the restart as before)."""
+        proc = getattr(self, "proc", None)
+        if proc is None or self._self_exit_code() != self.SELF_EXIT_CODE or getattr(self, "unusable", None):
+            return
+        if getattr(self, "_self_exit_counted_proc", None) is proc:
+            return
+        said = _sanitize_engine_err(getattr(self, "_last_err", None) or "fast prefill: quarantined (no drain proof)")
+        if not getattr(self, "restart_on_unusable", True):
+            msg = (f"the engine ended itself (exit code {self.SELF_EXIT_CODE}: {said}); it is not started again "
+                   "automatically (engine_restart_on_unusable is false); Unload and Load it in the Monitor")
+            print(msg, flush=True)
+            self._log_line(msg)
+            raise EngineUnusable(msg)
+        now, window = self._clock(), self.unusable_restart_window_s
+        times = [t for t in getattr(self, "unusable_restarts", ()) if now - t < window]
+        self.unusable_restarts = times
+        if not getattr(self, "_degraded_restart_pending", False) and len(times) >= self.unusable_restart_max:
+            self.unusable_capped_err = said              # /metrics: currently_unusable, as for a live engine
+            msg = (f"the engine ended itself (exit code {self.SELF_EXIT_CODE}: {said}); it is not started again "
+                   f"automatically (the limit of restarts for this: {len(times)} in the last {window / 60:g} min); "
+                   "Unload and Load it in the Monitor")
+            print(msg, flush=True)
+            self._log_line(msg)
+            raise EngineUnusable(msg)
+        if not count:
+            return
+        times.append(now)
+        self._self_exit_counted_proc = proc
+        msg = f"the engine ended itself (exit code {self.SELF_EXIT_CODE}: {said}); it is started again"
+        print(msg, flush=True)
+        self._log_line(msg)
 
     def restart(self):
         """Start the engine again (the same command) after it died; the new process has its own line queue."""
+        self._self_exit_gate(count=False)                # enforce engine_restart_on_unusable and cap before cooldown
         fails, since = getattr(self, "restart_failures", 0), getattr(self, "restart_failed_at", 0.0)
         wait = self.RESTART_COOLDOWN_S - (time.monotonic() - since)
         if fails >= self.RESTART_TRIES and wait > 0:  # W138: no load after load while it cannot start
             raise EngineDied(f"the engine could not be started {fails} times in a row; it is tried again in "
                              f"{wait:.0f} s (or Unload and Load it in the Monitor)")
+        self._self_exit_gate(count=True)                 # count this exited process at most once when launching
+        self._degraded_restart_pending = False
         try:
             self.proc.kill()
         except OSError:
@@ -1968,6 +2035,7 @@ class StrataEngine:
         self.progress = None
         self._fast = {}                                  # W206 (b)
         self._fast_strike_recorded = False               # GLMNEXT-83 WP1: at most 1 strike per request
+        self._last_err = None                            # this request's ERR text (_self_exit_gate)
         self.last_stop_to_done_ms = None                 # R5.1.1: this request's STOP -> DONE/ERR/EOF (ms)
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         if embeddings and self.info.get("vision_input")=="GPI1":
@@ -2398,17 +2466,26 @@ def engine_args(cfg: dict) -> list[str]:
     return args
 
 
-def child_env(cfg: dict) -> dict:
+def child_env(cfg: dict, parent_env=None) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
-    env = dict(os.environ)
+    env = dict(os.environ if parent_env is None else parent_env)
+    if os.name == "nt":
+        env = {key.upper(): value for key, value in env.items()}
     if gpu_list(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (setup's KFD order)
         env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     elif gpu_list(cfg):                              # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
-        env[str(k)] = str(v)
+        key = str(k)
+        env[key.upper() if os.name == "nt" else key] = str(v)
+    for k, v in (cfg.get("env_defaults") or {}).items():
+        key = str(k)
+        aliases = KDA_GRAPH_ALIASES if key == KDA_GRAPH_KEY else (key,)
+        # Check presence, including the empty string.
+        if all(alias not in env for alias in aliases):
+            env[key.upper() if os.name == "nt" else key] = str(v)
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"

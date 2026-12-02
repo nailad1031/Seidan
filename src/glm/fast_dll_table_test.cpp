@@ -767,37 +767,9 @@ void kv_in_place_quant_abi_and_caps() {
               "armed q4 accepts only q4");
         check(!fast_kv_in_place_import_quant_matches(3, 3), "invalid quant mode rejected by import guard");
     }
-    // (j) Kill switch parser (SEIDAN_FASTPF_KV_IN_PLACE_QUANT / STRATA_GLM_FASTPF_KV_IN_PLACE_QUANT)
-    {
-        using fastpf::KvInPlaceQuantPolicy;
-        check(fastpf::parse_kv_in_place_quant_env(nullptr) == KvInPlaceQuantPolicy::Fp16Only, "unset -> Fp16Only");
-        check(fastpf::parse_kv_in_place_quant_env("") == KvInPlaceQuantPolicy::Fp16Only, "empty -> Fp16Only");
-        check(fastpf::parse_kv_in_place_quant_env("fp16") == KvInPlaceQuantPolicy::Fp16Only, "'fp16' -> Fp16Only");
-        check(fastpf::parse_kv_in_place_quant_env("q8") == KvInPlaceQuantPolicy::Fp16AndQ8, "'q8' -> Fp16AndQ8");
-        check(fastpf::parse_kv_in_place_quant_env("all") == KvInPlaceQuantPolicy::All, "'all' -> All");
-        for (const char* bad : {"Q8", "q4", "invalid", "FP16", "ALL"}) {
-            const KvInPlaceQuantPolicy pol = fastpf::parse_kv_in_place_quant_env(bad);
-            check(pol == KvInPlaceQuantPolicy::Invalid, std::string("invalid kill switch rejected: ") + bad);
-            check(fastpf::kv_in_place_quant_policy_allows(pol, kvq::kFp16) &&
-                      !fastpf::kv_in_place_quant_policy_allows(pol, kvq::kQ8) &&
-                      !fastpf::kv_in_place_quant_policy_allows(pol, kvq::kQ4),
-                  std::string("invalid kill switch fails closed to fp16 only: ") + bad);
-        }
-        check(fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16Only, kvq::kFp16) &&
-                  !fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16Only, kvq::kQ8) &&
-                  !fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16Only, kvq::kQ4),
-              "Fp16Only allows fp16 only");
-        check(fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16AndQ8, kvq::kFp16) &&
-                  fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16AndQ8, kvq::kQ8) &&
-                  !fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::Fp16AndQ8, kvq::kQ4),
-              "Fp16AndQ8 allows fp16 + q8");
-        check(fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::All, kvq::kFp16) &&
-                  fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::All, kvq::kQ8) &&
-                  fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::All, kvq::kQ4) &&
-                  !fastpf::kv_in_place_quant_policy_allows(KvInPlaceQuantPolicy::All, 3),
-              "All allows fp16 + q8 + q4 only");
-    }
-    std::printf("kv_in_place_quant_abi_and_caps: v1/v2 24B builder, caps negotiation, import guard, kill switch OK\n");
+    // (j) The kill switch parser (SEIDAN_FASTPF_KV_IN_PLACE_QUANT) is tested once, in fast_prefill_plan_test (5.9),
+    // next to the parser itself.
+    std::printf("kv_in_place_quant_abi_and_caps: v1/v2 24B builder, caps negotiation, import guard OK\n");
 }
 
 }  // namespace
